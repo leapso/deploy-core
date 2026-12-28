@@ -1,0 +1,3114 @@
+# Contract of the Deploy API: the source of truth.
+# The code is compared to this file by `make test`. After a change: `make docs`.
+openapi: 3.0.3
+info:
+  title: Deploy API
+  # Version of this contract, not of the program: see "Compatibility" in API.md. `scripts/contract.sh` checks it.
+  version: "1.0"
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  description: |
+    Drives Docker and Caddy on **one** server. Each server has its own API; none of them knows about the others.
+
+    **Key**: `Authorization: Bearer <key>` header. The key is created at the first start, in the `api-key` file of the data directory.
+
+    **Accounts**: the API has none, the key gives access to everything. Accounts and their roles are handled by the interface.
+    The `X-Deploy-Actor` header (URL-encoded) tells who is acting: that name appears in the history.
+
+    **Compatibility**: the interface sends in `X-Deploy-Contract` the version of the contract it was built for.
+    If it cannot work with this server, every route except those needed to update answers `409 incompatible_version`.
+
+    **Saving is not deploying**: a change is saved in the compose file of the project, then applied by `…/deploy` or `deploy=true`.
+
+    **Jobs**: a long operation answers `202` with a job, to follow with `GET /jobs/{id}` or `GET /jobs/{id}/stream`.
+
+    **Live streams**: Server-Sent Events. `event: ping` every 15 seconds.
+servers:
+  - url: /v1
+security:
+  - apiKey: []
+tags:
+  - name: Server
+  - name: Projects
+  - name: Compose
+  - name: Services
+  - name: Deployments and jobs
+  - name: "Sources: Git and images"
+  - name: Databases
+  - name: "Domains, volumes, networks"
+  - name: Containers
+  - name: Logs
+  - name: Backups
+  - name: Cleanup and updates
+  - name: Ports and firewall
+  - name: Interface installed on the same machine
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Server]
+      summary: "Deploy responds, version"
+      description: Without a key.
+      security: []
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Health" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /server:
+    get:
+      operationId: getServer
+      tags: [Server]
+      summary: "Name, system, public IP, uptime, version, disks (with the estimated date they fill up), number of projects, services and containers, settings"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServerInfo" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /server/settings:
+    patch:
+      operationId: updateServerSettings
+      tags: [Server]
+      summary: "Days of logs and metrics kept, concurrent deployments, versions kept, time zone"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/SettingsPatch" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /server/restart:
+    post:
+      operationId: restartServer
+      tags: [Server]
+      summary: "Restarts Deploy, not the services"
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /server/api-key/rotate:
+    post:
+      operationId: rotateServerApiKey
+      tags: [Server]
+      summary: "Creates a new API key; the old one stays valid for 10 min"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RotatedKey" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /server/metrics:
+    get:
+      operationId: getServerMetrics
+      tags: [Server]
+      summary: "History of CPU, memory, disk, traffic (from, to, step)"
+      parameters:
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: step, in: query, schema: { type: integer }, description: "Duration of a point in seconds; automatic by default." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MetricSeries" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /metrics/stream:
+    get:
+      operationId: streamMetrics
+      tags: [Server]
+      summary: "SSE: live metrics of the server and all services, in a single stream"
+      description: |
+        `event: recent` first: `data` lists the last 30 seconds of the server (`LivePoint`), kept in memory only. Then `event: metrics` every second; `data` is a `Live`.
+      responses:
+        "200": { description: OK, content: { text/event-stream: { schema: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /events:
+    get:
+      operationId: getEvents
+      tags: [Server]
+      summary: Event journal from a cursor (after)
+      description: Nothing is lost if the interface was down.
+      parameters:
+      - { name: after, in: query, schema: { type: integer }, description: Number of the last item received. }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/EventPage" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /events/stream:
+    get:
+      operationId: streamEvents
+      tags: [Server]
+      summary: "SSE: the same events live (states, deployments, backups, certificates, restart loops)"
+      description: |
+        `event: event`; `data` is an `Event`, `id` its number. After an interruption, `Last-Event-ID` (or `after`) returns what was missed.
+      parameters:
+      - { name: after, in: query, schema: { type: integer }, description: Number of the last item received. }
+      responses:
+        "200": { description: OK, content: { text/event-stream: { schema: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects:
+    get:
+      operationId: listProjects
+      tags: [Projects]
+      summary: List with the number of services and a summarized state
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectViewList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createProject
+      tags: [Projects]
+      summary: "Creates a project, empty or from a compose file"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectCreate" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getProject
+      tags: [Projects]
+      summary: "Description, groups, summary of undeployed changes and Git differences"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    patch:
+      operationId: updateProject
+      tags: [Projects]
+      summary: "Name, description, link to the compose file of a repository"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectPatch" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteProject
+      tags: [Projects]
+      summary: Deletes the project
+      description: volumes=true also deletes the data.
+      parameters:
+      - { name: volumes, in: query, schema: { type: boolean }, description: Also deletes the data. }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/groups:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: putProjectGroups
+      tags: [Projects]
+      summary: "Visual groups, their order and services"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/GroupsIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/start:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: startProject
+      tags: [Projects]
+      summary: "Starts the stopped services, in dependency order"
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/stop:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: stopProject
+      tags: [Projects]
+      summary: "Stops everything, in reverse order"
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/restart:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restartProject
+      tags: [Projects]
+      summary: Restarts everything
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/deploy:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: deployProject
+      tags: [Projects]
+      summary: "Deploys the changed services, or those listed"
+      description: |
+        Without a body: applies the saved changes of the changed services, with the code and images already live.
+        `refresh: true` also fetches the latest code and images.
+      requestBody: { required: false, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectDeploy" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/changes:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getProjectChanges
+      tags: [Projects]
+      summary: "Differences between saved and deployed, services concerned"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Changes" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/changes/revert:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: revertProjectChanges
+      tags: [Projects]
+      summary: Goes back to the deployed state (compose file and variables)
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/env:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getProjectEnv
+      tags: [Projects]
+      summary: "Shared variables, masked unless reveal=true"
+      parameters:
+      - { name: reveal, in: query, schema: { type: boolean }, description: "Returns the values in clear text." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectEnv" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putProjectEnv
+      tags: [Projects]
+      summary: Replaces the shared variables
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectEnvIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectEnv" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/compose:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getProjectCompose
+      tags: [Compose]
+      summary: The YAML and its revision number
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ComposeText" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putProjectCompose
+      tags: [Compose]
+      summary: Saves without deploying
+      description: Rejected if the revision changed in the meantime.
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      - { name: dryRun, in: query, schema: { type: boolean }, description: Checks without saving. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ComposeIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /compose/validate:
+    post:
+      operationId: validateCompose
+      tags: [Compose]
+      summary: Checks a YAML and gives the line of each error
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ValidateIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ComposeCheck" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/import/preview:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: previewProjectImport
+      tags: [Compose]
+      summary: "Duplicates, suggested new names and each replacement (DB_HOST=db → db-2)"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ImportIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ImportPreview" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/import:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: importIntoProject
+      tags: [Compose]
+      summary: "Imports with the confirmed names and replacements, in a group, then starts"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ImportIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Created" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/git-changes:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getProjectGitChanges
+      tags: [Compose]
+      summary: Differences between the compose file of the repository and the one of Deploy
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/GitChanges" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/git-changes/resolve:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: resolveProjectGitChanges
+      tags: [Compose]
+      summary: Applies or ignores each difference
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/GitResolve" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/GitResolved" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services:
+    get:
+      operationId: listServices
+      tags: [Services]
+      summary: "All services of the server (project, state): state, what they wait for, addresses, CPU, memory, last deployment"
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: state, in: query, schema: { type: string }, description: "States, comma separated." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceViewList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/services:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: createProjectServices
+      tags: [Services]
+      summary: "Creates one or more services: Git, image or database"
+      description: |
+        Each service takes the same fields as `PATCH /services/{id}`, plus `backup` to create its backup routine.
+        `deploy: true` brings them live right away. `dryRun=true` checks names, ports and domains without creating anything.
+      parameters:
+      - { name: dryRun, in: query, schema: { type: boolean }, description: Checks without saving. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CreateServices" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Created" } } } }
+        "200": { description: Checked (dryRun), content: { application/json: { schema: { $ref: "#/components/schemas/Created" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getService
+      tags: [Services]
+      summary: "Details: configuration, addresses, restarts, available image update, services depending on it"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceDetail" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    patch:
+      operationId: updateService
+      tags: [Services]
+      summary: "Changes the settings, the name or the group"
+      description: |
+        Only the fields sent are changed; `null` removes a setting. Renaming updates the `depends_on` of the other services.
+        `deploy=true` applies right away, with the code already live.
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      - { name: deploy, in: query, schema: { type: boolean }, description: Applies right away. }
+      - { name: dryRun, in: query, schema: { type: boolean }, description: Checks without saving. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ServicePatch" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceSaved" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteService
+      tags: [Services]
+      summary: Deletes the service
+      description: Its volumes stay in the project.
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/compose:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceCompose
+      tags: [Services]
+      summary: The YAML block of the service
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ComposeText" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putServiceCompose
+      tags: [Services]
+      summary: Replaces this block
+      description: Same options as PATCH.
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      - { name: deploy, in: query, schema: { type: boolean }, description: Applies right away. }
+      - { name: dryRun, in: query, schema: { type: boolean }, description: Checks without saving. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ComposeIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceSaved" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/env:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceEnv
+      tags: [Services]
+      summary: "Variables of the service, masked unless reveal=true, with those inherited from the project"
+      parameters:
+      - { name: reveal, in: query, schema: { type: boolean }, description: "Returns the values in clear text." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceEnv" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putServiceEnv
+      tags: [Services]
+      summary: Replaces the variables of the service
+      parameters:
+      - { name: revision, in: query, schema: { type: integer }, description: "Revision read before the change; rejected (409) if it changed." }
+      - { name: deploy, in: query, schema: { type: boolean }, description: Applies right away. }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceEnvIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ServiceSaved" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/deploy:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: deployService
+      tags: [Services]
+      summary: "Redeploys with the latest code or image"
+      description: |
+        Also applies the saved settings. Dependencies that are stopped or were never deployed are started first.
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/start:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: startService
+      tags: [Services]
+      summary: Starts
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/stop:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: stopService
+      tags: [Services]
+      summary: Stops
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/restart:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restartService
+      tags: [Services]
+      summary: Restarts
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/metrics:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceMetrics
+      tags: [Services]
+      summary: "History of CPU, memory, traffic, requests per minute and 5xx errors"
+      parameters:
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: step, in: query, schema: { type: integer }, description: "Duration of a point in seconds; automatic by default." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/MetricSeries" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/terminal:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: openTerminal
+      tags: [Services]
+      summary: "WebSocket: terminal in the container (shell, replica)"
+      description: |
+        Binary messages: keyboard to the server, screen to the client.
+        Text message `{"type":"resize","cols":120,"rows":40}`: window size.
+      parameters:
+      - { name: shell, in: query, schema: { type: string }, description: "sh, bash, ash or zsh; the best one available by default." }
+      - { name: replica, in: query, schema: { type: integer }, description: "Replica number, starting at 1." }
+      - { name: cols, in: query, schema: { type: integer }, description: Terminal width. }
+      - { name: rows, in: query, schema: { type: integer }, description: Terminal height. }
+      responses:
+        "101": { description: WebSocket connection }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/webhook:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceWebhook
+      tags: [Services]
+      summary: Token of the deployment webhook
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Webhook" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/webhook/rotate:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: rotateServiceWebhook
+      tags: [Services]
+      summary: Changes this token
+      description: "Useful if the address leaks."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Webhook" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /deployments:
+    get:
+      operationId: listDeployments
+      tags: [Deployments and jobs]
+      summary: "History of the server, filterable by service or project"
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: status, in: query, schema: { type: string }, description: "Results, comma separated." }
+      - { name: after, in: query, schema: { type: string }, description: "Cursor: continues after the previous page." }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DeploymentList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /deployments/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getDeployment
+      tags: [Deployments and jobs]
+      summary: "Commit, author, duration, state, live version, related job"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Deployment" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /deployments/{id}/rollback:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: rollbackDeployment
+      tags: [Deployments and jobs]
+      summary: "Brings this version back live with the live settings"
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /jobs:
+    get:
+      operationId: listJobs
+      tags: [Deployments and jobs]
+      summary: "Current and past jobs, by type: history of cleanups and updates"
+      parameters:
+      - { name: type, in: query, schema: { type: string }, description: "Job types, comma separated." }
+      - { name: status, in: query, schema: { type: string }, description: "Results, comma separated." }
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: after, in: query, schema: { type: string }, description: "Cursor: continues after the previous page." }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/JobList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /jobs/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getJob
+      tags: [Deployments and jobs]
+      summary: "State, steps, duration, result, author"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /jobs/{id}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelJob
+      tags: [Deployments and jobs]
+      summary: Cancels
+      description: |
+        The live version is not touched.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /jobs/{id}/logs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listJobLogs
+      tags: [Deployments and jobs]
+      summary: Full logs
+      parameters:
+      - { name: after, in: query, schema: { type: integer }, description: Number of the last item received. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/JobLogList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /jobs/{id}/stream:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: streamJob
+      tags: [Deployments and jobs]
+      summary: "SSE: live logs and steps"
+      description: |
+        `event: job` on every state change (`Job`), `event: log` for each line (`JobLog`), then `event: end`.
+        Lines already written are sent at the start.
+      responses:
+        "200": { description: OK, content: { text/event-stream: { schema: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /git/accounts:
+    get:
+      operationId: listGitAccounts
+      tags: ["Sources: Git and images"]
+      summary: Git accounts known by the server and their state
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/GitAccountList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /git/accounts/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: putGitAccount
+      tags: ["Sources: Git and images"]
+      summary: "Adds or updates an account (GitHub, GitLab, Gitea)"
+      description: |
+        The id is chosen by the client.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/GitAccountIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/GitAccount" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/GitAccount" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteGitAccount
+      tags: ["Sources: Git and images"]
+      summary: Removes the account
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /git/accounts/{id}/repositories:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listGitAccountRepositories
+      tags: ["Sources: Git and images"]
+      summary: "Repositories: search, private or public, last activity"
+      parameters:
+      - { name: search, in: query, schema: { type: string }, description: Text to search for. }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepositoryList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /git/inspect:
+    post:
+      operationId: inspectRepository
+      tags: ["Sources: Git and images"]
+      summary: "Repository of an account or public link: accessible or not, branches, Dockerfile(s), targets, ports, compose file found"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/InspectRepoIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepoInspect" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /git/push:
+    post:
+      operationId: pushGit
+      tags: ["Sources: Git and images"]
+      summary: "Push received by the interface: redeploys all services following this repository and branch"
+      description: |
+        Received by the interface then forwarded to each server. The redeployment keeps the live settings.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/Push" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PushResult" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /hooks/{token}:
+    parameters:
+      - { name: token, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: receiveHook
+      tags: ["Sources: Git and images"]
+      summary: "Webhook of a single service"
+      description: |
+        Without an API key: the token in the address is enough. Accepts pushes from GitHub, GitLab and Gitea, or an empty body from a CI.
+        A push on another branch is ignored.
+      security: []
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/HookResult" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /images/inspect:
+    post:
+      operationId: inspectImage
+      tags: ["Sources: Git and images"]
+      summary: "Does the image exist? Deduced name and port"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/InspectImageIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ImageInspect" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /images/pulls:
+    get:
+      operationId: listImagePulls
+      tags: ["Sources: Git and images"]
+      summary: Last images pulled and result
+      parameters:
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ImagePullList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /registries:
+    get:
+      operationId: listRegistries
+      tags: ["Sources: Git and images"]
+      summary: "Registries of the server and shared ones: state, token expiry, quota, services using them"
+      description: |
+        The quota and token expiry are empty when the registry does not provide them.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /registries/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: putRegistry
+      tags: ["Sources: Git and images"]
+      summary: Adds or updates
+      description: |
+        The id is chosen by the client. For the same address, the registry of the server goes before the shared one.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Registry" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Registry" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteRegistry
+      tags: ["Sources: Git and images"]
+      summary: Deletes
+      description: Rejected if it is in use.
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /registries/test:
+    post:
+      operationId: testRegistry
+      tags: ["Sources: Git and images"]
+      summary: Tests a form or a registry already saved
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TestResult" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /databases/engines:
+    get:
+      operationId: listDatabaseEngines
+      tags: [Databases]
+      summary: "Engines and versions offered (PostgreSQL, MySQL, MariaDB, MongoDB, Redis)"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DBEngineList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/database:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceDatabase
+      tags: [Databases]
+      summary: "Host, database, data size, next version"
+      description: Full URL with reveal=true.
+      parameters:
+      - { name: reveal, in: query, schema: { type: boolean }, description: "Returns the values in clear text." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DatabaseInfo" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /services/{id}/database/upgrade:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceDatabaseUpgrade
+      tags: [Databases]
+      summary: "Estimated downtime, services affected, space needed"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UpgradePlan" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: upgradeServiceDatabase
+      tags: [Databases]
+      summary: "Backup, copy to a new volume, check, switch"
+      description: Automatic rollback on failure.
+      requestBody: { required: false, content: { application/json: { schema: { $ref: "#/components/schemas/UpgradeIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /domains:
+    get:
+      operationId: listDomains
+      tags: ["Domains, volumes, networks"]
+      summary: "All domains of the server, state and expiry of the certificate"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DomainInfoList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /domains/{domain}/check:
+    parameters:
+      - { name: domain, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: checkDomain
+      tags: ["Domains, volumes, networks"]
+      summary: "Checks port 80, DNS and Let's Encrypt, gives the record to create"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DomainCheck" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/volumes:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listProjectVolumes
+      tags: ["Domains, volumes, networks"]
+      summary: "Volumes, size, services using them"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/VolumeViewList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createProjectVolume
+      tags: ["Domains, volumes, networks"]
+      summary: Adds a volume to the compose file
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/NameIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/VolumeViewList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/volumes/{name}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: name, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteProjectVolume
+      tags: ["Domains, volumes, networks"]
+      summary: Deletes the volume and its data
+      description: Rejected if it is in use.
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/networks:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listProjectNetworks
+      tags: ["Domains, volumes, networks"]
+      summary: Networks of the project and connected services
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectNetworkList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createProjectNetwork
+      tags: ["Domains, volumes, networks"]
+      summary: Adds an own network or a shared one
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectNetworkIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/ProjectNetworkList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /projects/{id}/networks/{name}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: name, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteProjectNetwork
+      tags: ["Domains, volumes, networks"]
+      summary: Removes the network
+      description: Rejected if it is in use.
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /networks:
+    get:
+      operationId: listNetworks
+      tags: ["Domains, volumes, networks"]
+      summary: "Shared networks of the server, with the address of each service (api:8080)"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SharedNetworkList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createNetwork
+      tags: ["Domains, volumes, networks"]
+      summary: Creates a shared network
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/NameIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/SharedNetworkList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /networks/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteNetwork
+      tags: ["Domains, volumes, networks"]
+      summary: Deletes
+      description: Rejected if it is in use.
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /containers:
+    get:
+      operationId: listContainers
+      tags: [Containers]
+      summary: "All containers: origin, image, state, CPU, memory"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContainerViewList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /containers/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getContainer
+      tags: [Containers]
+      summary: "Image, date, command, ports, volumes, network"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContainerDetail" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteContainer
+      tags: [Containers]
+      summary: "Deletes a container outside Deploy, volumes kept"
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /containers/{id}/start:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: startContainer
+      tags: [Containers]
+      summary: Starts (outside Deploy)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContainerDetail" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /containers/{id}/stop:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: stopContainer
+      tags: [Containers]
+      summary: Stops (outside Deploy)
+      description: Rejected for Caddy and Deploy.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContainerDetail" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /containers/{id}/restart:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restartContainer
+      tags: [Containers]
+      summary: Restarts Caddy
+      description: Deploy goes through /server/restart.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ContainerDetail" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /logs:
+    get:
+      operationId: getLogs
+      tags: [Logs]
+      summary: Lines paginated by cursor
+      description: |
+        From newest to oldest, returned in chronological order. `before` and `after` take the `cursor` of a line.
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: container, in: query, schema: { type: string }, description: "Container ids, comma separated." }
+      - { name: origin, in: query, schema: { type: string }, description: "service, proxy, deploy, interface, external." }
+      - { name: level, in: query, schema: { type: string }, description: "debug, info, warn, error." }
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: search, in: query, schema: { type: string }, description: Text to search for. }
+      - { name: before, in: query, schema: { type: string }, description: "Cursor: older lines." }
+      - { name: after, in: query, schema: { type: string }, description: "Cursor: continues after the previous page." }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/LogPage" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /logs/histogram:
+    get:
+      operationId: getLogHistogram
+      tags: [Logs]
+      summary: Number of lines per time slice and per level
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: container, in: query, schema: { type: string }, description: "Container ids, comma separated." }
+      - { name: origin, in: query, schema: { type: string }, description: "service, proxy, deploy, interface, external." }
+      - { name: level, in: query, schema: { type: string }, description: "debug, info, warn, error." }
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: search, in: query, schema: { type: string }, description: Text to search for. }
+      - { name: buckets, in: query, schema: { type: integer }, description: Number of slices. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Histogram" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /logs/stream:
+    get:
+      operationId: streamLogs
+      tags: [Logs]
+      summary: "SSE: live logs"
+      description: |
+        `event: lines`; `data` is a list of `LogLine`, `id` the cursor of the last one.
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: container, in: query, schema: { type: string }, description: "Container ids, comma separated." }
+      - { name: origin, in: query, schema: { type: string }, description: "service, proxy, deploy, interface, external." }
+      - { name: level, in: query, schema: { type: string }, description: "debug, info, warn, error." }
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: search, in: query, schema: { type: string }, description: Text to search for. }
+      - { name: after, in: query, schema: { type: string }, description: "Cursor: continues after the previous page." }
+      responses:
+        "200": { description: OK, content: { text/event-stream: { schema: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /logs/download:
+    get:
+      operationId: downloadLogs
+      tags: [Logs]
+      summary: Text file of the filtered lines
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: container, in: query, schema: { type: string }, description: "Container ids, comma separated." }
+      - { name: origin, in: query, schema: { type: string }, description: "service, proxy, deploy, interface, external." }
+      - { name: level, in: query, schema: { type: string }, description: "debug, info, warn, error." }
+      - { name: from, in: query, schema: { type: string, format: date-time }, description: Start of the period. }
+      - { name: to, in: query, schema: { type: string, format: date-time }, description: End of the period. }
+      - { name: search, in: query, schema: { type: string }, description: Text to search for. }
+      responses:
+        "200": { description: OK, content: { text/plain: { schema: { type: string } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/summary:
+    get:
+      operationId: getBackupSummary
+      tags: [Backups]
+      summary: "Success rate, stored space, next run"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/BackupSummary" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/sources:
+    get:
+      operationId: listBackupSources
+      tags: [Backups]
+      summary: "Databases and volumes, backed up or not, services to stop for a restore"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/BackupSourceList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/sources/ignore:
+    post:
+      operationId: ignoreBackupSources
+      tags: [Backups]
+      summary: No longer report these items
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/IgnoreIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/BackupSourceList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/plans:
+    get:
+      operationId: listBackupPlans
+      tags: [Backups]
+      summary: "Routines, last result, space used"
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: kind, in: query, schema: { type: string }, description: "database, volume, folder or config." }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PlanList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createBackupPlans
+      tags: [Backups]
+      summary: "Creates one or more routines (database, volume, folder, configuration)"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/PlansIn" } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/PlanList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/plans/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      operationId: updateBackupPlan
+      tags: [Backups]
+      summary: "Changes frequency, retention, destination, stopping of the service"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/PlanIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteBackupPlan
+      tags: [Backups]
+      summary: Deletes the routine
+      description: runs=true also deletes its backups.
+      parameters:
+      - { name: runs, in: query, schema: { type: boolean }, description: Also deletes its backups (job). }
+      responses:
+        "204": { description: Done }
+        "202": { description: Job started (runs=true), content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/runs:
+    get:
+      operationId: listBackupRuns
+      tags: [Backups]
+      summary: "Backups made, filterable by service, routine, result"
+      parameters:
+      - { name: project, in: query, schema: { type: string }, description: Project id. }
+      - { name: service, in: query, schema: { type: string }, description: Service id. }
+      - { name: plan, in: query, schema: { type: string }, description: Routine id. }
+      - { name: kind, in: query, schema: { type: string }, description: "database, volume, folder or config." }
+      - { name: status, in: query, schema: { type: string }, description: "Results, comma separated." }
+      - { name: after, in: query, schema: { type: string }, description: "Cursor: continues after the previous page." }
+      - { name: limit, in: query, schema: { type: integer }, description: Number of items per page. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RunList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: startBackups
+      tags: [Backups]
+      summary: "Runs now: one routine, several, all, or a service"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/RunIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/runs/{id}/restore:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restoreBackup
+      tags: [Backups]
+      summary: "Restores, backing up the current data first by default"
+      requestBody: { required: false, content: { application/json: { schema: { $ref: "#/components/schemas/RestoreIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/runs/{id}/download:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: downloadBackup
+      tags: [Backups]
+      summary: Downloads the archive
+      responses:
+        "200": { description: OK, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/destinations:
+    get:
+      operationId: listBackupDestinations
+      tags: [Backups]
+      summary: S3 destinations and space used
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DestinationList" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/destinations/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: putBackupDestination
+      tags: [Backups]
+      summary: Adds or updates
+      description: |
+        The id is chosen by the client.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/DestinationIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Destination" } } } }
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Destination" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteBackupDestination
+      tags: [Backups]
+      summary: Deletes
+      description: Rejected if a routine uses it.
+      responses:
+        "204": { description: Done }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/destinations/test:
+    post:
+      operationId: testBackupDestination
+      tags: [Backups]
+      summary: Tests writing and reading
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/DestinationIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/TestResult" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /backups/key:
+    get:
+      operationId: getBackupKey
+      tags: [Backups]
+      summary: Passphrase of the archives
+      description: |
+        Keep it outside the server: without it, encrypted backups cannot be read if the server is lost.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/BackupKey" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /cleanup:
+    get:
+      operationId: getCleanup
+      tags: [Cleanup and updates]
+      summary: "Last scan: images, cache, stopped containers, orphan volumes, logs, by age"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/CleanupView" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: startCleanup
+      tags: [Cleanup and updates]
+      summary: Cleans the chosen items
+      description: "`items` cleans whole categories; `images`, `containers` and `volumes` name what to delete one by one. An image or a container used again since the scan is kept."
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CleanupIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /cleanup/scan:
+    post:
+      operationId: scanCleanup
+      tags: [Cleanup and updates]
+      summary: Runs the scan again
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /cleanup/schedule:
+    put:
+      operationId: putCleanupSchedule
+      tags: [Cleanup and updates]
+      summary: "Automatic cleanup: frequency, time, items (never volumes)"
+      description: Runs even when the interface is down.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CleanupScheduleIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/CleanupSchedule" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /updates:
+    get:
+      operationId: getUpdates
+      tags: [Cleanup and updates]
+      summary: "Installed version, available version, notes"
+      description: refresh=true checks now.
+      parameters:
+      - { name: refresh, in: query, schema: { type: boolean }, description: Checks now. }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UpdateInfo" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: installUpdate
+      tags: [Cleanup and updates]
+      summary: "Installs a version, goes back to the previous one by itself on failure"
+      requestBody: { required: false, content: { application/json: { schema: { $ref: "#/components/schemas/VersionIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /firewall:
+    get:
+      operationId: getFirewall
+      tags: [Ports and firewall]
+      summary: "Ports used on the server, by whom, and who can reach them"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Firewall" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putFirewall
+      tags: [Ports and firewall]
+      summary: "Turns ufw on or off"
+      description: "SSH always stays open. Applied on trial: without `POST /firewall/confirm` before `confirmUntil`, the old setting comes back."
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/FirewallIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Firewall" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /firewall/ports:
+    put:
+      operationId: putPort
+      tags: [Ports and firewall]
+      summary: "Opens a port, limits it to some addresses or closes it"
+      description: "A port published by a service closes when the service is stopped or deleted, and reopens when it starts again. Closing or limiting is applied on trial (`confirmUntil`); opening is immediate."
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/PortRule" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Firewall" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /firewall/confirm:
+    post:
+      operationId: confirmFirewall
+      tags: [Ports and firewall]
+      summary: "Keeps the setting on trial"
+      description: "Reaching it proves that access was not cut."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Firewall" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /ports/test:
+    post:
+      operationId: testPorts
+      tags: [Ports and firewall]
+      summary: "Tries TCP ports of a machine, from this server"
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/PortTestIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PortTests" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /interface:
+    get:
+      operationId: getInterface
+      tags: [Interface installed on the same machine]
+      summary: "Domain, HTTPS and DNS state, version"
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/InterfaceInfo" } } } }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: putInterface
+      tags: [Interface installed on the same machine]
+      summary: Changes the domain of the interface
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/InterfaceIn" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/InterfaceInfo" } } } }
+        default: { $ref: "#/components/responses/Error" }
+  /interface/update:
+    post:
+      operationId: updateInterface
+      tags: [Interface installed on the same machine]
+      summary: Replaces the container of the interface with the new version
+      requestBody: { required: false, content: { application/json: { schema: { $ref: "#/components/schemas/ImageIn" } } } }
+      responses:
+        "202": { description: Job started, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        default: { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    apiKey: { type: http, scheme: bearer }
+  responses:
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    Error:
+      type: object
+      required: [status, code, message, details]
+      properties:
+        status: { type: integer }
+        code: { type: string, description: "stable, for programs to test: validation_error, not_found, conflict, busy, in_use…" }
+        message: { type: string, description: to display as is }
+        details:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
+              line: { type: integer }
+              column: { type: integer }
+    AgeBucket:
+      type: object
+      required: [bytes, count, olderThanDays]
+      properties:
+        olderThanDays: { type: integer }
+        count: { type: integer }
+        bytes: { type: integer }
+    BackupIn:
+      type: object
+      required: [destinationId, frequency]
+      properties:
+        destinationId: { type: string }
+        frequency: { type: string, enum: [hourly, "6h", daily, weekly, monthly] }
+        time: { type: string, description: "HH:MM, time zone of the server" }
+        weekday: { type: integer, nullable: true, description: "1 (Monday) to 7 (Sunday)" }
+        monthDay: { type: integer, nullable: true, description: "1 to 31; 31 = last day" }
+        retentionDays: { type: integer }
+    BackupKey:
+      type: object
+      required: [passphrase]
+      properties:
+        passphrase: { type: string }
+    BackupSource:
+      type: object
+      required: [backedUp, ignored, key, kind, lastBackupAt, name, planIds, projectId, projectName, services, sizeBytes]
+      properties:
+        key: { type: string }
+        kind: { type: string, enum: [database, volume] }
+        name: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        serviceId: { type: string }
+        volume: { type: string }
+        engine: { type: string }
+        sizeBytes: { type: integer, nullable: true }
+        backedUp: { type: boolean }
+        ignored: { type: boolean }
+        planIds: { type: array, items: { type: string } }
+        lastBackupAt: { type: string, format: date-time, nullable: true }
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceRef" }, description: stopped during a restore }
+    BackupSourceList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/BackupSource" } }
+        nextCursor: { type: string, nullable: true }
+    BackupSummary:
+      type: object
+      required: [backups, days, failed, failingPlanIds, lastRun, nextRunAt, plans, storedBytes, succeeded, successRate, unprotected]
+      properties:
+        days: { type: integer }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        successRate: { type: number, nullable: true, description: "null: no backup over the period" }
+        storedBytes: { type: integer }
+        backups: { type: integer }
+        plans: { type: integer }
+        nextRunAt: { type: string, format: date-time, nullable: true }
+        nextPlanId: { type: string }
+        lastRun: { nullable: true, allOf: [{ $ref: "#/components/schemas/Run" }] }
+        failingPlanIds: { type: array, items: { type: string }, description: routines whose last run failed }
+        unprotected: { type: integer }
+    Certificate:
+      type: object
+      required: [expiresAt, issuedAt, status]
+      properties:
+        status: { type: string, enum: [none, pending, valid, expiring, expired, failed], description: "none (without HTTPS or not deployed) | pending | valid | expiring | expired | failed" }
+        issuer: { type: string }
+        issuedAt: { type: string, format: date-time, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        error: { type: string }
+    Changes:
+      type: object
+      required: [revision, services]
+      properties:
+        revision: { type: integer }
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceChange" } }
+    Check:
+      type: object
+      required: [message, status]
+      properties:
+        status: { type: string, enum: [ok, warning, error, skipped] }
+        message: { type: string }
+    CleanupEntry:
+      type: object
+      required: [at, bytes, id, name, origin]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        bytes: { type: integer }
+        at: { type: string, format: date-time, nullable: true, description: "creation, or last use" }
+        projectId: { type: string }
+        projectName: { type: string }
+        origin: { type: string, enum: [deploy, external] }
+    CleanupGroup:
+      type: object
+      required: [ages, bytes, count, entries, item]
+      properties:
+        item: { type: string }
+        count: { type: integer }
+        bytes: { type: integer }
+        ages: { type: array, items: { $ref: "#/components/schemas/AgeBucket" } }
+        entries: { type: array, items: { $ref: "#/components/schemas/CleanupEntry" } }
+    CleanupIn:
+      type: object
+      example: { items: [images, buildCache, containers], olderThanDays: 7 }
+      properties:
+        items: { type: array, items: { type: string }, description: "images, buildCache, containers, logs: everything found by the scan" }
+        images: { type: array, items: { type: string }, description: "ids: only these images" }
+        containers: { type: array, items: { type: string }, description: "ids: only these containers" }
+        volumes: { type: array, items: { type: string }, description: "ids of orphan volumes, one by one" }
+        olderThanDays: { type: integer }
+    CleanupLast:
+      type: object
+      required: [at, freedBytes, jobId, trigger]
+      properties:
+        at: { type: string, format: date-time }
+        freedBytes: { type: integer }
+        trigger: { type: string }
+        jobId: { type: string }
+    CleanupScan:
+      type: object
+      required: [bytes, groups, scannedAt]
+      properties:
+        scannedAt: { type: string, format: date-time }
+        bytes: { type: integer, description: "reclaimable, excluding volumes" }
+        groups: { type: array, items: { $ref: "#/components/schemas/CleanupGroup" } }
+    CleanupSchedule:
+      type: object
+      required: [enabled, frequency, items, monthDay, nextRunAt, olderThanDays, time, weekday]
+      properties:
+        enabled: { type: boolean }
+        frequency: { type: string, enum: [daily, weekly, monthly] }
+        time: { type: string }
+        weekday: { type: integer }
+        monthDay: { type: integer }
+        items: { type: array, items: { type: string } }
+        olderThanDays: { type: integer }
+        nextRunAt: { type: string, format: date-time, nullable: true }
+    CleanupScheduleIn:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        frequency: { type: string, enum: [daily, weekly, monthly] }
+        time: { type: string }
+        weekday: { type: integer, description: "1 (Monday) to 7 (Sunday)" }
+        monthDay: { type: integer, description: "1 to 31; 31 = last day" }
+        items: { type: array, items: { type: string }, description: "images, buildCache, containers, logs; never volumes" }
+        olderThanDays: { type: integer }
+    CleanupView:
+      type: object
+      required: [last, scan, schedule]
+      properties:
+        scan: { nullable: true, allOf: [{ $ref: "#/components/schemas/CleanupScan" }], description: "null: never scanned" }
+        last: { nullable: true, allOf: [{ $ref: "#/components/schemas/CleanupLast" }] }
+        schedule: { $ref: "#/components/schemas/CleanupSchedule" }
+        jobId: { type: string, description: scan or cleanup in progress }
+    Commit:
+      type: object
+      properties:
+        sha: { type: string }
+        message: { type: string }
+        author: { type: string }
+    Component:
+      type: object
+      required: [status, version]
+      properties:
+        status: { type: string, enum: [ok, error] }
+        version: { type: string }
+        message: { type: string }
+    ComposeCheck:
+      type: object
+      description: "response of `POST /compose/validate`."
+      required: [issues, networks, services, valid, volumes]
+      properties:
+        valid: { type: boolean }
+        issues: { type: array, items: { $ref: "#/components/schemas/Issue" } }
+        services: { type: array, items: { $ref: "#/components/schemas/ComposeService" } }
+        volumes: { type: array, items: { type: string } }
+        networks: { type: array, items: { type: string } }
+    ComposeIn:
+      type: object
+      example: { compose: "services:\n  web:\n    image: nginx:alpine\n" }
+      required: [compose]
+      properties:
+        compose: { type: string }
+    ComposeInfo:
+      type: object
+      required: [path, services]
+      properties:
+        path: { type: string }
+        services: { type: array, items: { type: string } }
+        error: { type: string }
+    ComposeService:
+      type: object
+      required: [database, dependsOn, domains, name, ports, source]
+      properties:
+        name: { type: string }
+        source: { $ref: "#/components/schemas/SourceView" }
+        database: { nullable: true, allOf: [{ $ref: "#/components/schemas/DatabaseRef" }] }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        domains: { type: array, items: { type: string } }
+        dependsOn: { type: array, items: { type: string } }
+    ComposeText:
+      type: object
+      required: [compose, revision]
+      properties:
+        revision: { type: integer }
+        compose: { type: string }
+    ContainerDetail:
+      type: object
+      required: [actions, command, cpuPercent, createdAt, exitCode, finishedAt, health, id, image, imageId, inService, labels, memoryBytes, memoryLimitBytes, name, networks, origin, ports, restartCount, restartPolicy, startedAt, state, volumes]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        origin: { type: string, enum: [service, proxy, deploy, interface, external] }
+        projectId: { type: string }
+        projectName: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        replica: { type: integer }
+        inService: { type: boolean, description: "false: old version or version being started" }
+        image: { type: string }
+        state: { type: string }
+        health: { type: string }
+        cpuPercent: { type: number, nullable: true }
+        memoryBytes: { type: integer, nullable: true }
+        memoryLimitBytes: { type: integer }
+        restartCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        actions: { type: array, items: { type: string, enum: [start, stop, restart, delete] } }
+        imageId: { type: string }
+        command: { type: array, items: { type: string } }
+        restartPolicy: { type: string }
+        exitCode: { type: integer, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+        error: { type: string }
+        ports: { type: array, items: { $ref: "#/components/schemas/PortBinding" } }
+        volumes: { type: array, items: { $ref: "#/components/schemas/MountPoint" } }
+        networks: { type: array, items: { $ref: "#/components/schemas/Endpoint" } }
+        labels: { type: object, additionalProperties: { type: string } }
+    ContainerView:
+      type: object
+      required: [actions, cpuPercent, createdAt, health, id, image, inService, memoryBytes, memoryLimitBytes, name, origin, restartCount, startedAt, state]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        origin: { type: string, enum: [service, proxy, deploy, interface, external] }
+        projectId: { type: string }
+        projectName: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        replica: { type: integer }
+        inService: { type: boolean, description: "false: old version or version being started" }
+        image: { type: string }
+        state: { type: string }
+        health: { type: string }
+        cpuPercent: { type: number, nullable: true }
+        memoryBytes: { type: integer, nullable: true }
+        memoryLimitBytes: { type: integer }
+        restartCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        actions: { type: array, items: { type: string, enum: [start, stop, restart, delete] } }
+    ContainerViewList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ContainerView" } }
+        nextCursor: { type: string, nullable: true }
+    CreateServices:
+      type: object
+      example: { services: [{ name: web, source: { type: image, image: "nginx:alpine" }, domains: [{ host: www.example.com, port: 80 }], volumes: [{ type: volume, source: site, target: /usr/share/nginx/html }] }, { name: db, source: { type: database, engine: postgres, version: "17" } }], deploy: true }
+      required: [services]
+      properties:
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceCreate" } }
+        deploy: { type: boolean }
+    Created:
+      type: object
+      required: [job, services]
+      properties:
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceView" } }
+        job: { nullable: true, allOf: [{ $ref: "#/components/schemas/Job" }], description: null without deploy }
+    DBEngine:
+      type: object
+      description: a database engine offered at creation.
+      required: [engine, label, port, versions]
+      properties:
+        engine: { type: string }
+        label: { type: string }
+        versions: { type: array, items: { type: string }, description: the first one is the most recent }
+        port: { type: integer }
+    DBEngineList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/DBEngine" } }
+        nextCursor: { type: string, nullable: true }
+    DNSRecord:
+      type: object
+      required: [name, type, value]
+      properties:
+        type: { type: string, enum: [A, AAAA] }
+        name: { type: string }
+        value: { type: string }
+    DatabaseInfo:
+      type: object
+      required: [connections, database, engine, externalUrl, host, image, label, maxConnections, nextVersion, password, port, serverVersion, sizeBytes, upgradeVersions, url, username, version, volume]
+      properties:
+        engine: { type: string }
+        label: { type: string }
+        version: { type: string }
+        serverVersion: { type: string }
+        image: { type: string }
+        host: { type: string }
+        port: { type: integer }
+        database: { type: string }
+        username: { type: string }
+        password: { type: string, nullable: true, description: "null: masked" }
+        url: { type: string }
+        externalUrl: { type: string, nullable: true, description: database open to the internet }
+        volume: { type: string }
+        sizeBytes: { type: integer, nullable: true }
+        connections: { type: integer, nullable: true }
+        maxConnections: { type: integer, nullable: true }
+        nextVersion: { type: string }
+        upgradeVersions: { type: array, items: { type: string } }
+    DatabaseRef:
+      type: object
+      required: [engine, version]
+      properties:
+        engine: { type: string }
+        version: { type: string }
+    Deployment:
+      type: object
+      description: a version of a service going live.
+      required: [canRollback, createdAt, durationMs, finishedAt, id, image, inService, jobId, projectId, serviceId, serviceName, startedAt, status, trigger]
+      properties:
+        id: { type: string }
+        jobId: { type: string }
+        projectId: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        trigger: { type: string }
+        actor: { type: string }
+        image: { type: string }
+        imageDigest: { type: string }
+        repository: { type: string }
+        branch: { type: string }
+        commitSha: { type: string }
+        commitMessage: { type: string }
+        commitAuthor: { type: string }
+        rollbackOf: { type: string }
+        error: { type: string }
+        inService: { type: boolean }
+        canRollback: { type: boolean }
+        durationMs: { type: integer, nullable: true }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+    DeploymentList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Deployment" } }
+        nextCursor: { type: string, nullable: true }
+    Destination:
+      type: object
+      required: [accessKey, backups, bucket, checkedAt, createdAt, endpoint, id, name, pathStyle, plans, prefix, region, shared, status, updatedAt, usedBytes]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        accessKey: { type: string }
+        pathStyle: { type: boolean }
+        shared: { type: boolean }
+        status: { type: string, enum: [unknown, ok, error] }
+        error: { type: string }
+        checkedAt: { type: string, format: date-time, nullable: true }
+        usedBytes: { type: integer, description: backups of this server }
+        backups: { type: integer }
+        plans: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    DestinationIn:
+      type: object
+      properties:
+        id: { type: string, description: test of a saved destination }
+        name: { type: string }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        accessKey: { type: string }
+        secretKey: { type: string, nullable: true, description: "null: keep the stored one" }
+        pathStyle: { type: boolean }
+        shared: { type: boolean }
+    DestinationList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Destination" } }
+        nextCursor: { type: string, nullable: true }
+    Diff:
+      type: object
+      description: "a key that changes. From/To are YAML extracts (\"\" = missing)."
+      required: [change, from, id, scope, to]
+      properties:
+        id: { type: string }
+        scope: { type: string, enum: [service, volume, network, top] }
+        service: { type: string, description: "name of the service, volume or network" }
+        key: { type: string, description: "empty: the whole item" }
+        change: { type: string, enum: [added, removed, changed] }
+        from: { type: string }
+        to: { type: string }
+    DiskInfo:
+      type: object
+      required: [fullAt, mountpoint, totalBytes, usedBytes]
+      properties:
+        mountpoint: { type: string }
+        totalBytes: { type: integer }
+        usedBytes: { type: integer }
+        fullAt: { type: string, format: date-time, nullable: true, description: "estimated saturation; null: stable or not enough history" }
+    DockerfileInfo:
+      type: object
+      required: [directory, dockerfile, path, ports, targets]
+      properties:
+        path: { type: string, description: api/Dockerfile }
+        directory: { type: string, description: api }
+        dockerfile: { type: string }
+        targets: { type: array, items: { type: string } }
+        ports: { type: array, items: { type: integer } }
+    DomainCheck:
+      type: object
+      required: [certificate, details, dns, domain, expectedIps, ok, port80, records, resolvedIps]
+      properties:
+        domain: { type: string }
+        ok: { type: boolean }
+        dns: { $ref: "#/components/schemas/Check" }
+        port80: { $ref: "#/components/schemas/Check" }
+        certificate: { $ref: "#/components/schemas/Check" }
+        resolvedIps: { type: array, items: { type: string } }
+        expectedIps: { type: array, items: { type: string } }
+        records: { type: array, items: { $ref: "#/components/schemas/DNSRecord" }, description: records to create }
+        details: { $ref: "#/components/schemas/Certificate" }
+    DomainIn:
+      type: object
+      required: [host, port]
+      properties:
+        host: { type: string }
+        port: { type: integer, description: container port }
+        https: { type: boolean, nullable: true, description: true by default }
+    DomainInfo:
+      type: object
+      required: [certificate, deployed, domain, https, port, url, usage]
+      properties:
+        domain: { type: string }
+        url: { type: string }
+        https: { type: boolean }
+        port: { type: integer }
+        redirectTo: { type: string }
+        usage: { type: string, enum: [service, interface] }
+        projectId: { type: string }
+        projectName: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        deployed: { type: boolean }
+        certificate: { $ref: "#/components/schemas/Certificate" }
+    DomainInfoList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/DomainInfo" } }
+        nextCursor: { type: string, nullable: true }
+    DomainView:
+      type: object
+      required: [deployed, host, https, port, url]
+      properties:
+        host: { type: string }
+        port: { type: integer }
+        https: { type: boolean }
+        url: { type: string }
+        deployed: { type: boolean, description: already served by Caddy }
+    Endpoint:
+      type: object
+      required: [ip, network]
+      properties:
+        network: { type: string }
+        ip: { type: string }
+    EnvIn:
+      type: object
+      description: Value nil keeps the stored value.
+      required: [key]
+      properties:
+        key: { type: string }
+        value: { type: string, nullable: true, description: null keeps the stored value }
+    EnvVar:
+      type: object
+      required: [key, value]
+      properties:
+        key: { type: string }
+        value: { type: string, nullable: true, description: "null: masked value" }
+    Event:
+      type: object
+      description: one line of the server journal. Seq is used as a cursor.
+      required: [data, message, seq, severity, timestamp, type]
+      properties:
+        seq: { type: integer }
+        timestamp: { type: string, format: date-time }
+        type: { type: string }
+        severity: { type: string, enum: [info, success, warning, error] }
+        projectId: { type: string }
+        serviceId: { type: string }
+        jobId: { type: string }
+        actor: { type: string }
+        message: { type: string }
+        data: { nullable: true }
+    EventPage:
+      type: object
+      required: [items, lastSeq, more]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        lastSeq: { type: integer, description: "cursor to pass back in `after`" }
+        more: { type: boolean }
+    Field:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string }
+        message: { type: string }
+        line: { type: integer }
+        column: { type: integer }
+    GitAccount:
+      type: object
+      required: [checkedAt, createdAt, expiresAt, id, name, provider, shared, status, updatedAt, url, usedBy]
+      properties:
+        id: { type: string }
+        provider: { type: string, enum: [github, gitlab, gitea] }
+        name: { type: string }
+        url: { type: string }
+        shared: { type: boolean }
+        status: { type: string, enum: [unknown, ok, error, expired] }
+        error: { type: string }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        checkedAt: { type: string, format: date-time, nullable: true }
+        usedBy: { type: array, items: { $ref: "#/components/schemas/ServiceRef" } }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    GitAccountIn:
+      type: object
+      properties:
+        provider: { type: string, enum: [github, gitlab, gitea] }
+        name: { type: string }
+        url: { type: string }
+        token: { type: string, nullable: true, description: "null: keep the stored one" }
+        shared: { type: boolean }
+        expiresAt: { type: string, format: date-time, nullable: true }
+    GitAccountList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/GitAccount" } }
+        nextCursor: { type: string, nullable: true }
+    GitChanges:
+      type: object
+      required: [changes, commit, git]
+      properties:
+        git: { nullable: true, allOf: [{ $ref: "#/components/schemas/GitLink" }] }
+        commit: { $ref: "#/components/schemas/Commit" }
+        changes: { type: array, items: { $ref: "#/components/schemas/Diff" } }
+    GitFile:
+      type: object
+      required: [repository]
+      properties:
+        accountId: { type: string }
+        repository: { type: string }
+        branch: { type: string }
+        path: { type: string }
+    GitLink:
+      type: object
+      description: compose.yaml tracked in a repository.
+      required: [branch, checkedAt, path, repository]
+      properties:
+        accountId: { type: string }
+        repository: { type: string }
+        branch: { type: string }
+        path: { type: string }
+        checkedAt: { type: string, format: date-time, nullable: true }
+        error: { type: string }
+    GitResolve:
+      type: object
+      required: [items]
+      properties:
+        commit: { type: string, description: commit shown to the person }
+        items: { type: object, additionalProperties: { type: string }, description: "difference id → apply | ignore" }
+    GitResolved:
+      type: object
+      required: [applied, project, remaining]
+      properties:
+        applied: { type: integer }
+        remaining: { type: integer }
+        project: { $ref: "#/components/schemas/ProjectView" }
+    Group:
+      type: object
+      description: "visual grouping of services, without technical effect."
+      required: [id, name, serviceIds]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        serviceIds: { type: array, items: { type: string } }
+    GroupsIn:
+      type: object
+      required: [groups]
+      properties:
+        groups: { type: array, items: { $ref: "#/components/schemas/Group" } }
+    Health:
+      type: object
+      required: [name, status, version]
+      properties:
+        status: { type: string, description: ok }
+        name: { type: string, description: deploy }
+        version: { type: string }
+    HealthIn:
+      type: object
+      required: [command]
+      properties:
+        command: { type: string, description: command run in the container }
+        interval: { type: string, description: "30s, 1m" }
+        timeout: { type: string }
+        startPeriod: { type: string }
+        retries: { type: integer }
+    HealthView:
+      type: object
+      required: [command, interval, retries, startPeriod, timeout]
+      properties:
+        command: { type: string }
+        interval: { type: string }
+        timeout: { type: string }
+        startPeriod: { type: string }
+        retries: { type: integer }
+    Histogram:
+      type: object
+      required: [buckets, from, stepSeconds, to, total]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        stepSeconds: { type: integer }
+        total: { type: integer }
+        buckets: { type: array, items: { $ref: "#/components/schemas/LogBucket" } }
+    HookResult:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [queued, ignored] }
+        reason: { type: string }
+        jobId: { type: string }
+    IgnoreIn:
+      type: object
+      required: [keys]
+      properties:
+        keys: { type: array, items: { type: string } }
+        ignored: { type: boolean, nullable: true, description: "false: report again" }
+    ImageIn:
+      type: object
+      properties:
+        image: { type: string }
+    ImageInspect:
+      type: object
+      description: "response of `POST /images/inspect`."
+      required: [compatible, digest, exists, image, message, name, ports, registry, tag, volumes]
+      properties:
+        image: { type: string }
+        exists: { type: boolean }
+        message: { type: string }
+        name: { type: string, description: suggested service name }
+        tag: { type: string }
+        digest: { type: string }
+        ports: { type: array, items: { type: integer } }
+        registry: { type: string }
+        registryId: { type: string }
+        compatible: { type: boolean, description: exists for the processor of this server }
+        databaseEngine: { type: string }
+        volumes: { type: array, items: { type: string } }
+    ImagePull:
+      type: object
+      required: [durationMs, id, image, ok, registry, timestamp]
+      properties:
+        id: { type: integer }
+        timestamp: { type: string, format: date-time }
+        image: { type: string }
+        registry: { type: string }
+        service: { type: string }
+        ok: { type: boolean }
+        error: { type: string }
+        durationMs: { type: integer }
+    ImagePullList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ImagePull" } }
+        nextCursor: { type: string, nullable: true }
+    ImageUpdate:
+      type: object
+      description: a more recent image exists under the same tag.
+      required: [checkedAt, digest, image]
+      properties:
+        image: { type: string }
+        digest: { type: string }
+        checkedAt: { type: string, format: date-time }
+    ImportIn:
+      type: object
+      properties:
+        compose: { type: string }
+        git: { nullable: true, allOf: [{ $ref: "#/components/schemas/GitFile" }], description: instead of compose }
+        env: { type: array, items: { $ref: "#/components/schemas/Var" } }
+        names: { type: object, additionalProperties: { type: string }, description: "service → new name" }
+        volumes: { type: object, additionalProperties: { type: string }, description: "volume → new name" }
+        skipReplacements: { type: array, items: { type: string } }
+        groupId: { type: string }
+        groupName: { type: string, description: creates a group }
+        deploy: { type: boolean }
+    ImportName:
+      type: object
+      required: [conflict, name, newName]
+      properties:
+        name: { type: string }
+        newName: { type: string }
+        conflict: { type: boolean, description: name already taken in the project }
+    ImportPreview:
+      type: object
+      required: [compose, conflicts, issues, missingVariables, replacements, services, sharedNetworksToCreate, variables, volumes]
+      properties:
+        services: { type: array, items: { $ref: "#/components/schemas/ImportName" } }
+        volumes: { type: array, items: { $ref: "#/components/schemas/ImportName" } }
+        sharedNetworksToCreate: { type: array, items: { type: string } }
+        replacements: { type: array, items: { $ref: "#/components/schemas/Reference" } }
+        variables: { type: array, items: { $ref: "#/components/schemas/ImportVar" } }
+        missingVariables: { type: array, items: { type: string }, description: referenced but defined nowhere }
+        issues: { type: array, items: { $ref: "#/components/schemas/Issue" } }
+        conflicts: { type: array, items: { $ref: "#/components/schemas/Field" }, description: ports and domains already taken }
+        compose: { type: string, description: result of the merge }
+    ImportVar:
+      type: object
+      required: [conflict, key]
+      properties:
+        key: { type: string }
+        conflict: { type: boolean, description: "already defined with another value: the one of the project is kept" }
+    InspectImageIn:
+      type: object
+      required: [image]
+      properties:
+        image: { type: string }
+    InspectRepoIn:
+      type: object
+      required: [repository]
+      properties:
+        accountId: { type: string }
+        repository: { type: string }
+        branch: { type: string }
+    InterfaceIn:
+      type: object
+      properties:
+        domain: { type: string, nullable: true, description: "null or empty: no more domain" }
+        https: { type: boolean, nullable: true, description: true by default }
+    Firewall:
+      type: object
+      required: [available, confirmUntil, enabled, ports]
+      properties:
+        available: { type: boolean, description: ufw and nftables are installed }
+        message: { type: string, description: why it is not available }
+        enabled: { type: boolean, description: ufw is active }
+        confirmUntil: { type: string, format: date-time, nullable: true, description: "setting on trial: reverted at this time without confirmation" }
+        ports: { type: array, items: { $ref: "#/components/schemas/PortView" } }
+    FirewallIn:
+      type: object
+      required: [enabled, open]
+      properties:
+        enabled: { type: boolean }
+        open: { type: array, description: "ports to open at the same time; existing rules stay", items: { $ref: "#/components/schemas/PortRef" } }
+    PortRef:
+      type: object
+      required: [port, protocol]
+      properties:
+        port: { type: integer }
+        protocol: { type: string, enum: [tcp, udp] }
+    PortRule:
+      type: object
+      required: [access, port, protocol, sources]
+      properties:
+        port: { type: integer }
+        protocol: { type: string, enum: [tcp, udp] }
+        access: { type: string, enum: [open, limited, closed] }
+        sources: { type: array, items: { type: string }, description: "allowed IP addresses or ranges (limited)" }
+        serviceId: { type: string, description: "service that will publish this port at the next deployment; found automatically if already live" }
+    PortTest:
+      type: object
+      required: [port, status]
+      properties:
+        port: { type: integer }
+        status: { type: string, enum: [open, refused, filtered], description: "refused: reachable but nothing responds; filtered: no response" }
+    PortTestIn:
+      type: object
+      required: [host, ports]
+      properties:
+        host: { type: string }
+        ports: { type: array, items: { type: integer } }
+    PortTests:
+      type: object
+      required: [results]
+      properties:
+        results: { type: array, items: { $ref: "#/components/schemas/PortTest" } }
+    PortView:
+      type: object
+      required: [access, listening, localOnly, origin, port, program, protocol, reopens, required, sources]
+      properties:
+        port: { type: integer }
+        protocol: { type: string, enum: [tcp, udp] }
+        listening: { type: boolean, description: a program uses this port }
+        localOnly: { type: boolean, description: only reachable from the machine itself }
+        origin: { type: string, enum: [ssh, deploy, proxy, interface, service, container, system, none] }
+        program: { type: string }
+        containerId: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        access: { type: string, enum: [open, limited, closed] }
+        sources: { type: array, items: { type: string } }
+        reopens: { type: boolean, description: "stopped service: the port will reopen with it" }
+        required: { type: boolean, description: cannot be closed (SSH) }
+    InterfaceInfo:
+      type: object
+      required: [check, domain, https, installed, url, version]
+      properties:
+        installed: { type: boolean, description: container present on this machine }
+        containerId: { type: string }
+        state: { type: string }
+        image: { type: string }
+        version: { type: string }
+        domain: { type: string }
+        https: { type: boolean }
+        url: { type: string }
+        check: { nullable: true, allOf: [{ $ref: "#/components/schemas/DomainCheck" }], description: DNS and certificate }
+        jobId: { type: string }
+    Issue:
+      type: object
+      description: a problem found in the file (line and column starting at 1).
+      required: [column, level, line, message, path]
+      properties:
+        level: { type: string, enum: [error, warning] }
+        line: { type: integer }
+        column: { type: integer }
+        path: { type: string }
+        message: { type: string }
+    Job:
+      type: object
+      required: [createdAt, durationMs, finishedAt, id, result, serviceIds, startedAt, status, steps, title, trigger, type]
+      properties:
+        id: { type: string }
+        type: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+        title: { type: string }
+        projectId: { type: string }
+        serviceIds: { type: array, items: { type: string } }
+        actor: { type: string }
+        trigger: { type: string }
+        steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
+        result: { nullable: true }
+        error: { type: string }
+        durationMs: { type: integer, nullable: true }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+    JobList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Job" } }
+        nextCursor: { type: string, nullable: true }
+    JobLog:
+      type: object
+      required: [level, message, seq, timestamp]
+      properties:
+        seq: { type: integer }
+        timestamp: { type: string, format: date-time }
+        level: { type: string }
+        service: { type: string }
+        message: { type: string }
+    JobLogList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/JobLog" } }
+        nextCursor: { type: string, nullable: true }
+    KeyChange:
+      type: object
+      description: variable values are never given (from and to are null).
+      required: [change, from, key, to]
+      properties:
+        key: { type: string }
+        change: { type: string }
+        from: { type: string, nullable: true }
+        to: { type: string, nullable: true }
+    Live:
+      type: object
+      description: "a message of `/metrics/stream`."
+      required: [containers, server, services, timestamp]
+      properties:
+        timestamp: { type: string, format: date-time }
+        server: { $ref: "#/components/schemas/LiveServer" }
+        services: { type: array, items: { $ref: "#/components/schemas/LiveContainer" } }
+        containers: { type: array, items: { $ref: "#/components/schemas/LiveContainer" } }
+    LiveContainer:
+      type: object
+      required: [cpuPercent, id, memoryBytes, rxBytesPerSec, txBytesPerSec]
+      properties:
+        id: { type: string }
+        serviceId: { type: string }
+        cpuPercent: { type: number }
+        memoryBytes: { type: integer }
+        rxBytesPerSec: { type: number }
+        txBytesPerSec: { type: number }
+    LivePoint:
+      type: object
+      description: "one second of the server, sent when `/metrics/stream` opens."
+      required: [cpuPercent, memoryBytes, memoryTotalBytes, rxBytesPerSec, timestamp, txBytesPerSec]
+      properties:
+        timestamp: { type: string, format: date-time }
+        cpuPercent: { type: number }
+        memoryBytes: { type: integer }
+        memoryTotalBytes: { type: integer }
+        rxBytesPerSec: { type: number }
+        txBytesPerSec: { type: number }
+    LiveServer:
+      type: object
+      required: [cpuPercent, diskUsedBytes, load, memoryBytes, memoryTotalBytes, rxBytesPerSec, txBytesPerSec]
+      properties:
+        cpuPercent: { type: number }
+        memoryBytes: { type: integer }
+        memoryTotalBytes: { type: integer }
+        diskUsedBytes: { type: integer }
+        rxBytesPerSec: { type: number }
+        txBytesPerSec: { type: number }
+        load: { type: array, items: { type: number } }
+    LogBucket:
+      type: object
+      required: [debug, error, info, timestamp, warn]
+      properties:
+        timestamp: { type: string, format: date-time }
+        debug: { type: integer }
+        info: { type: integer }
+        warn: { type: integer }
+        error: { type: integer }
+    LogLine:
+      type: object
+      description: one line of a container log.
+      required: [containerId, containerName, cursor, level, message, origin, stream, timestamp]
+      properties:
+        cursor: { type: string }
+        timestamp: { type: string, format: date-time }
+        level: { type: string, enum: [debug, info, warn, error] }
+        stream: { type: string }
+        origin: { type: string, enum: [service, proxy, deploy, interface, external] }
+        projectId: { type: string }
+        serviceId: { type: string }
+        serviceName: { type: string }
+        containerId: { type: string }
+        containerName: { type: string }
+        replica: { type: integer }
+        message: { type: string }
+    LogPage:
+      type: object
+      required: [items, more]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/LogLine" } }
+        more: { type: boolean, description: more lines exist in this direction }
+    MetricPoint:
+      type: object
+      required: [cpuMaxPercent, cpuPercent, memoryBytes, rxBytesPerSec, timestamp, txBytesPerSec]
+      properties:
+        timestamp: { type: string, format: date-time }
+        cpuPercent: { type: number, nullable: true, description: "null: no measurement (stopped service)" }
+        cpuMaxPercent: { type: number, nullable: true }
+        memoryBytes: { type: integer, nullable: true }
+        rxBytesPerSec: { type: number, nullable: true }
+        txBytesPerSec: { type: number, nullable: true }
+        diskUsedBytes: { type: integer, nullable: true }
+        requestsPerMin: { type: number, nullable: true }
+        errors4xxPerMin: { type: number, nullable: true }
+        errors5xxPerMin: { type: number, nullable: true }
+        p95Ms: { type: number, nullable: true }
+    MetricSeries:
+      type: object
+      required: [from, points, stepSeconds, to]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        stepSeconds: { type: integer }
+        points: { type: array, items: { $ref: "#/components/schemas/MetricPoint" } }
+    Mount:
+      type: object
+      required: [target]
+      properties:
+        type: { type: string, enum: [volume, bind, tmpfs] }
+        source: { type: string, description: volume of the project or folder of the server }
+        target: { type: string, description: path in the container }
+        readOnly: { type: boolean }
+    MountPoint:
+      type: object
+      required: [readOnly, source, target, type]
+      properties:
+        type: { type: string }
+        source: { type: string }
+        target: { type: string }
+        readOnly: { type: boolean }
+    NameIn:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    NetworkMember:
+      type: object
+      required: [addresses, projectId, projectName, serviceId, serviceName, state]
+      properties:
+        serviceId: { type: string }
+        serviceName: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        addresses: { type: array, items: { type: string }, description: "api:8080" }
+        state: { type: string, enum: [running, completed, stopped, crashed, failed, unhealthy, degraded, deploying, waiting, starting, not_deployed] }
+    Plan:
+      type: object
+      required: [backups, createdAt, destinationId, enabled, encrypt, frequency, id, kind, label, lastRun, monthDay, nextRunAt, retentionDays, stopService, storedBytes, time, updatedAt, weekday]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [database, volume, folder, config] }
+        label: { type: string }
+        projectId: { type: string }
+        serviceId: { type: string }
+        volume: { type: string }
+        path: { type: string }
+        scope: { type: string, description: "config: all | compose" }
+        destinationId: { type: string }
+        frequency: { type: string, enum: [hourly, "6h", daily, weekly, monthly, on_change] }
+        time: { type: string }
+        weekday: { type: integer }
+        monthDay: { type: integer }
+        retentionDays: { type: integer }
+        encrypt: { type: boolean }
+        stopService: { type: boolean }
+        enabled: { type: boolean }
+        nextRunAt: { type: string, format: date-time, nullable: true }
+        storedBytes: { type: integer }
+        backups: { type: integer }
+        lastRun: { nullable: true, allOf: [{ $ref: "#/components/schemas/Run" }] }
+        jobId: { type: string, description: backup in progress }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    PlanIn:
+      type: object
+      properties:
+        kind: { type: string, nullable: true }
+        projectId: { type: string, nullable: true }
+        serviceId: { type: string, nullable: true }
+        volume: { type: string, nullable: true }
+        path: { type: string, nullable: true, description: "folder: absolute path on the server" }
+        scope: { type: string, nullable: true }
+        destinationId: { type: string, nullable: true }
+        frequency: { type: string, nullable: true }
+        time: { type: string, nullable: true, description: "HH:MM, time zone of the server" }
+        weekday: { type: integer, nullable: true, description: "1 (Monday) to 7 (Sunday)" }
+        monthDay: { type: integer, nullable: true, description: "1 to 31; 31 = last day" }
+        retentionDays: { type: integer, nullable: true, description: the last backup is always kept }
+        encrypt: { type: boolean, nullable: true }
+        stopService: { type: boolean, nullable: true, description: "volume: stops the services during the copy" }
+        enabled: { type: boolean, nullable: true }
+    PlanList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Plan" } }
+        nextCursor: { type: string, nullable: true }
+    PlansIn:
+      type: object
+      required: [plans]
+      properties:
+        plans: { type: array, items: { $ref: "#/components/schemas/PlanIn" } }
+    Port:
+      type: object
+      required: [container]
+      properties:
+        host: { type: integer, description: server port }
+        container: { type: integer, description: port in the container }
+        protocol: { type: string, enum: [tcp, udp] }
+        ip: { type: string, description: "listen address; empty = all" }
+    PortBinding:
+      type: object
+      required: [container, host, protocol]
+      properties:
+        host: { type: integer, description: "0: port not open on the server" }
+        container: { type: integer }
+        protocol: { type: string }
+        ip: { type: string }
+    ProjectCreate:
+      type: object
+      example: { name: Boutique, description: Website and API }
+      required: [name]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        compose: { type: string }
+        env: { type: array, items: { $ref: "#/components/schemas/Var" } }
+    ProjectDeploy:
+      type: object
+      properties:
+        serviceIds: { type: array, items: { type: string }, description: "empty: the changed services" }
+        refresh: { type: boolean, description: also fetch the latest code and images }
+    ProjectEnv:
+      type: object
+      required: [revision, variables]
+      properties:
+        revision: { type: integer }
+        variables: { type: array, items: { $ref: "#/components/schemas/EnvVar" } }
+    ProjectEnvIn:
+      type: object
+      required: [variables]
+      properties:
+        variables: { type: array, items: { $ref: "#/components/schemas/EnvIn" }, description: "null value: keep the stored one" }
+    ProjectNetwork:
+      type: object
+      required: [default, dockerName, exists, internal, name, services, shared]
+      properties:
+        name: { type: string }
+        dockerName: { type: string }
+        default: { type: boolean }
+        shared: { type: boolean }
+        internal: { type: boolean, description: without internet access }
+        exists: { type: boolean }
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceRef" } }
+    ProjectNetworkIn:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        shared: { type: boolean, description: network shared between projects }
+    ProjectNetworkList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ProjectNetwork" } }
+        nextCursor: { type: string, nullable: true }
+    ProjectPatch:
+      type: object
+      properties:
+        name: { type: string, nullable: true }
+        description: { type: string, nullable: true }
+        git: { nullable: true, allOf: [{ $ref: "#/components/schemas/GitFile" }], description: null removes the link }
+    ProjectView:
+      type: object
+      required: [changedServiceIds, changes, createdAt, description, git, gitChanges, groups, id, name, networks, revision, services, sharedVariables, state, states, updatedAt, volumes, warnings]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        revision: { type: integer }
+        groups: { type: array, items: { $ref: "#/components/schemas/Group" } }
+        git: { nullable: true, allOf: [{ $ref: "#/components/schemas/GitLink" }] }
+        gitChanges: { type: integer }
+        changes: { type: integer, description: services to redeploy }
+        changedServiceIds: { type: array, items: { type: string } }
+        sharedVariables: { type: integer }
+        volumes: { type: integer }
+        networks: { type: integer }
+        warnings: { type: array, items: { $ref: "#/components/schemas/Warning" } }
+        services: { type: integer }
+        states: { type: object, additionalProperties: { type: integer } }
+        state: { type: string, description: worst state of the project }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ProjectViewList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ProjectView" } }
+        nextCursor: { type: string, nullable: true }
+    Push:
+      type: object
+      required: [repository, branch, commit]
+      properties:
+        repository: { type: string }
+        branch: { type: string }
+        defaultBranch: { type: string }
+        commit: { $ref: "#/components/schemas/Commit" }
+    PushResult:
+      type: object
+      required: [checkedProjectIds, jobs]
+      properties:
+        jobs: { type: array, items: { nullable: true, allOf: [{ $ref: "#/components/schemas/Job" }] } }
+        checkedProjectIds: { type: array, items: { type: string }, description: projects whose compose file follows this repository }
+    Quota:
+      type: object
+      required: [limit, remaining, windowHours]
+      properties:
+        limit: { type: integer }
+        remaining: { type: integer }
+        windowHours: { type: integer }
+    Reference:
+      type: object
+      description: a value of an imported service containing the name of a renamed service.
+      required: [from, id, path, service, target, to]
+      properties:
+        id: { type: string }
+        service: { type: string, description: service containing the value (original name) }
+        path: { type: string, description: "environment.DB_HOST, command…" }
+        from: { type: string }
+        to: { type: string }
+        target: { type: string, description: renamed service (original name) }
+    Registry:
+      type: object
+      required: [active, checkedAt, createdAt, expiresAt, id, name, quota, shared, status, updatedAt, url, usedBy, username]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        url: { type: string, description: "ghcr.io, registry.example.com/team" }
+        username: { type: string }
+        shared: { type: boolean }
+        active: { type: boolean, description: "false: a registry of this server has the same address and takes precedence" }
+        status: { type: string, enum: [unknown, ok, error, expired] }
+        error: { type: string }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        checkedAt: { type: string, format: date-time, nullable: true }
+        quota: { nullable: true, allOf: [{ $ref: "#/components/schemas/Quota" }] }
+        usedBy: { type: array, items: { $ref: "#/components/schemas/ServiceRef" } }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    RegistryIn:
+      type: object
+      properties:
+        id: { type: string, description: test of a saved registry }
+        name: { type: string }
+        url: { type: string }
+        username: { type: string }
+        password: { type: string, nullable: true, description: "null: keep the stored one" }
+        shared: { type: boolean }
+        expiresAt: { type: string, format: date-time, nullable: true }
+    RegistryList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Registry" } }
+        nextCursor: { type: string, nullable: true }
+    RepoInspect:
+      type: object
+      required: [accessible, branch, branches, commit, composeFiles, defaultBranch, dockerfiles, message, name, repository]
+      properties:
+        repository: { type: string }
+        accessible: { type: boolean }
+        message: { type: string }
+        name: { type: string }
+        defaultBranch: { type: string }
+        branch: { type: string }
+        branches: { type: array, items: { type: string } }
+        commit: { nullable: true, allOf: [{ $ref: "#/components/schemas/Commit" }] }
+        dockerfiles: { type: array, items: { $ref: "#/components/schemas/DockerfileInfo" } }
+        composeFiles: { type: array, items: { $ref: "#/components/schemas/ComposeInfo" } }
+    Repository:
+      type: object
+      required: [defaultBranch, description, name, private, updatedAt, url]
+      properties:
+        name: { type: string, description: account/project }
+        url: { type: string }
+        private: { type: boolean }
+        defaultBranch: { type: string }
+        description: { type: string }
+        updatedAt: { type: string, format: date-time, nullable: true }
+    RepositoryList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Repository" } }
+        nextCursor: { type: string, nullable: true }
+    RestoreIn:
+      type: object
+      example: { safetyBackup: true }
+      properties:
+        safetyBackup: { type: boolean, nullable: true, description: "true by default: backs up the current data first" }
+        serviceId: { type: string, description: another database of the same engine }
+    RotatedKey:
+      type: object
+      required: [apiKey, previousValidUntil]
+      properties:
+        apiKey: { type: string }
+        previousValidUntil: { type: string, format: date-time }
+    Run:
+      type: object
+      required: [destinationId, durationMs, encrypted, finishedAt, id, kind, label, sizeBytes, startedAt, status, trigger]
+      properties:
+        id: { type: string }
+        planId: { type: string }
+        jobId: { type: string }
+        kind: { type: string }
+        projectId: { type: string }
+        serviceId: { type: string }
+        volume: { type: string }
+        path: { type: string }
+        scope: { type: string }
+        label: { type: string }
+        engine: { type: string, description: "\"postgres 17\"" }
+        destinationId: { type: string }
+        trigger: { type: string, enum: [manual, schedule, safety, upgrade] }
+        actor: { type: string }
+        status: { type: string, enum: [running, succeeded, failed] }
+        sizeBytes: { type: integer }
+        encrypted: { type: boolean }
+        error: { type: string }
+        durationMs: { type: integer, nullable: true }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time, nullable: true }
+    RunIn:
+      type: object
+      example: { all: true }
+      properties:
+        planIds: { type: array, items: { type: string }, description: routines to run }
+        serviceId: { type: string, description: all routines of a service }
+        all: { type: boolean, description: all routines }
+    RunList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Run" } }
+        nextCursor: { type: string, nullable: true }
+    ServerInfo:
+      type: object
+      required: [arch, bootedAt, contract, counts, cpuCount, disks, docker, eventSeq, hostname, httpPort, httpsPort, id, kernel, memoryTotalBytes, os, proxy, publicIps, settings, startedAt, usage, version]
+      properties:
+        id: { type: string }
+        hostname: { type: string }
+        os: { type: string }
+        kernel: { type: string }
+        arch: { type: string }
+        cpuCount: { type: integer }
+        memoryTotalBytes: { type: integer }
+        publicIps: { type: array, items: { type: string } }
+        bootedAt: { type: string, format: date-time, nullable: true }
+        startedAt: { type: string, format: date-time, description: start of Deploy }
+        version: { type: string }
+        contract: { type: string, description: version of the API contract }
+        docker: { $ref: "#/components/schemas/Component" }
+        proxy: { $ref: "#/components/schemas/Component" }
+        httpPort: { type: integer }
+        httpsPort: { type: integer }
+        disks: { type: array, items: { $ref: "#/components/schemas/DiskInfo" } }
+        usage: { $ref: "#/components/schemas/LiveServer" }
+        counts: { type: object, additionalProperties: { type: integer } }
+        settings: { $ref: "#/components/schemas/Settings" }
+        eventSeq: { type: integer, description: cursor of the last event }
+    ServiceChange:
+      type: object
+      required: [change, keys, name, restart, serviceId, sharedVariables]
+      properties:
+        serviceId: { type: string }
+        name: { type: string }
+        deployedName: { type: string }
+        change: { type: string, enum: [added, removed, changed] }
+        restart: { type: boolean }
+        keys: { type: array, items: { $ref: "#/components/schemas/KeyChange" } }
+        sharedVariables: { type: array, items: { $ref: "#/components/schemas/VarsChange" } }
+    ServiceConfig:
+      type: object
+      description: "the saved settings, in the form accepted by PATCH."
+      required: [auto, command, cpus, dependsOn, domains, expose, healthcheck, memoryBytes, networks, ports, redirects, replicas, restart, sharedEnv, source, strategy, volumes]
+      properties:
+        source: { $ref: "#/components/schemas/SourceView" }
+        auto: { type: boolean }
+        command: { type: string }
+        restart: { type: string }
+        replicas: { type: integer }
+        dependsOn: { type: array, items: { type: string } }
+        expose: { type: array, items: { type: integer } }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        domains: { type: array, items: { $ref: "#/components/schemas/DomainView" } }
+        redirects: { type: array, items: { type: string } }
+        volumes: { type: array, items: { $ref: "#/components/schemas/Mount" } }
+        networks: { type: array, items: { type: string } }
+        healthcheck: { nullable: true, allOf: [{ $ref: "#/components/schemas/HealthView" }] }
+        cpus: { type: number }
+        memoryBytes: { type: integer }
+        strategy: { type: string }
+        sharedEnv: { type: boolean }
+    ServiceCreate:
+      type: object
+      required: [name, source]
+      properties:
+        name: { type: string, nullable: true }
+        groupId: { type: string, nullable: true }
+        source: { nullable: true, allOf: [{ $ref: "#/components/schemas/Source" }] }
+        auto: { type: boolean, nullable: true, description: redeploy on every push }
+        command: { type: string, nullable: true }
+        environment: { type: array, items: { $ref: "#/components/schemas/EnvIn" } }
+        sharedEnv: { type: boolean, nullable: true }
+        restart: { type: string, nullable: true, description: "no, always, on-failure, unless-stopped" }
+        replicas: { type: integer, nullable: true }
+        dependsOn: { type: array, items: { type: string }, description: names of the services to start first }
+        expose: { type: array, items: { type: integer }, description: internal ports shown to the other services }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        domains: { type: array, items: { $ref: "#/components/schemas/DomainIn" } }
+        redirects: { type: array, items: { type: string }, description: domains redirected to the first domain }
+        volumes: { type: array, items: { $ref: "#/components/schemas/Mount" } }
+        networks: { type: array, items: { type: string }, description: "networks of the project; empty = default network" }
+        healthcheck: { nullable: true, allOf: [{ $ref: "#/components/schemas/HealthIn" }] }
+        cpus: { type: number, nullable: true, description: number of processors }
+        memory: { type: string, nullable: true, description: "512m, 2g" }
+        strategy: { type: string, nullable: true }
+        backup: { nullable: true, allOf: [{ $ref: "#/components/schemas/BackupIn" }], description: backup routine (database or volumes) }
+    ServiceDetail:
+      type: object
+      required: [addresses, changed, config, containers, cpuPercent, createdAt, database, dependents, deployment, domains, exitCode, id, imageUpdate, lastDeployment, memoryBytes, memoryLimitBytes, message, name, online, ports, projectId, projectName, removed, replicas, restartCount, revision, runningReplicas, source, startedAt, state, stopRequired, type, waitingFor, warnings]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        groupId: { type: string }
+        type: { type: string, enum: [app, database] }
+        database: { nullable: true, allOf: [{ $ref: "#/components/schemas/DatabaseRef" }] }
+        source: { $ref: "#/components/schemas/SourceView" }
+        state: { type: string, enum: [running, completed, stopped, crashed, failed, unhealthy, degraded, deploying, waiting, starting, not_deployed] }
+        online: { type: boolean }
+        message: { type: string }
+        waitingFor: { type: array, items: { type: string } }
+        jobId: { type: string }
+        runningReplicas: { type: integer }
+        replicas: { type: integer }
+        startedAt: { type: string, format: date-time, nullable: true }
+        restartCount: { type: integer }
+        exitCode: { type: integer, nullable: true }
+        changed: { type: boolean, description: settings saved but not deployed }
+        removed: { type: boolean, description: "removed from the compose file, deleted at the next deployment" }
+        addresses: { type: array, items: { type: string } }
+        domains: { type: array, items: { $ref: "#/components/schemas/DomainView" } }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        cpuPercent: { type: number, nullable: true }
+        memoryBytes: { type: integer, nullable: true }
+        memoryLimitBytes: { type: integer }
+        imageUpdate: { nullable: true, allOf: [{ $ref: "#/components/schemas/ImageUpdate" }] }
+        lastDeployment: { nullable: true, allOf: [{ $ref: "#/components/schemas/Deployment" }] }
+        createdAt: { type: string, format: date-time }
+        revision: { type: integer }
+        config: { nullable: true, allOf: [{ $ref: "#/components/schemas/ServiceConfig" }], description: null if the service was removed from the compose file }
+        dependents: { type: array, items: { $ref: "#/components/schemas/ServiceRef" } }
+        containers: { type: array, items: { $ref: "#/components/schemas/ContainerView" } }
+        deployment: { nullable: true, allOf: [{ $ref: "#/components/schemas/Deployment" }], description: live version }
+        warnings: { type: array, items: { $ref: "#/components/schemas/Warning" } }
+        stopRequired: { type: boolean, description: the old version is stopped before the new one (port or volume) }
+    ServiceEnv:
+      type: object
+      required: [revision, shared, sharedEnv, variables]
+      properties:
+        revision: { type: integer }
+        variables: { type: array, items: { $ref: "#/components/schemas/EnvVar" } }
+        sharedEnv: { type: boolean, description: the service receives all shared variables }
+        shared: { type: array, items: { $ref: "#/components/schemas/EnvVar" }, description: shared variables received or referenced by the service }
+    ServiceEnvIn:
+      type: object
+      required: [variables]
+      properties:
+        variables: { type: array, items: { $ref: "#/components/schemas/EnvIn" } }
+        sharedEnv: { type: boolean, nullable: true }
+    ServicePatch:
+      type: object
+      example: { replicas: 2, environment: [{ key: LOG_LEVEL, value: info }], memory: 512m }
+      description: "the settings of a service. A missing field does not change, null removes it."
+      properties:
+        name: { type: string, nullable: true }
+        groupId: { type: string, nullable: true }
+        source: { nullable: true, allOf: [{ $ref: "#/components/schemas/Source" }] }
+        auto: { type: boolean, nullable: true, description: redeploy on every push }
+        command: { type: string, nullable: true }
+        environment: { type: array, items: { $ref: "#/components/schemas/EnvIn" } }
+        sharedEnv: { type: boolean, nullable: true }
+        restart: { type: string, nullable: true, description: "no, always, on-failure, unless-stopped" }
+        replicas: { type: integer, nullable: true }
+        dependsOn: { type: array, items: { type: string }, description: names of the services to start first }
+        expose: { type: array, items: { type: integer }, description: internal ports shown to the other services }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        domains: { type: array, items: { $ref: "#/components/schemas/DomainIn" } }
+        redirects: { type: array, items: { type: string }, description: domains redirected to the first domain }
+        volumes: { type: array, items: { $ref: "#/components/schemas/Mount" } }
+        networks: { type: array, items: { type: string }, description: "networks of the project; empty = default network" }
+        healthcheck: { nullable: true, allOf: [{ $ref: "#/components/schemas/HealthIn" }] }
+        cpus: { type: number, nullable: true, description: number of processors }
+        memory: { type: string, nullable: true, description: "512m, 2g" }
+        strategy: { type: string, nullable: true }
+    ServiceRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+    ServiceSaved:
+      type: object
+      required: [job, keys, restart, service]
+      properties:
+        service: { nullable: true, allOf: [{ $ref: "#/components/schemas/ServiceDetail" }], description: null with dryRun }
+        keys: { type: array, items: { type: string }, description: changed compose keys }
+        restart: { type: boolean, description: the container will have to be recreated }
+        job: { nullable: true, allOf: [{ $ref: "#/components/schemas/Job" }], description: null without deploy }
+    ServiceView:
+      type: object
+      description: "one line of `GET /services`."
+      required: [addresses, changed, cpuPercent, createdAt, database, domains, exitCode, id, imageUpdate, lastDeployment, memoryBytes, memoryLimitBytes, message, name, online, ports, projectId, projectName, removed, replicas, restartCount, runningReplicas, source, startedAt, state, type, waitingFor]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        projectId: { type: string }
+        projectName: { type: string }
+        groupId: { type: string }
+        type: { type: string, enum: [app, database] }
+        database: { nullable: true, allOf: [{ $ref: "#/components/schemas/DatabaseRef" }] }
+        source: { $ref: "#/components/schemas/SourceView" }
+        state: { type: string, enum: [running, completed, stopped, crashed, failed, unhealthy, degraded, deploying, waiting, starting, not_deployed] }
+        online: { type: boolean }
+        message: { type: string }
+        waitingFor: { type: array, items: { type: string } }
+        jobId: { type: string }
+        runningReplicas: { type: integer }
+        replicas: { type: integer }
+        startedAt: { type: string, format: date-time, nullable: true }
+        restartCount: { type: integer }
+        exitCode: { type: integer, nullable: true }
+        changed: { type: boolean, description: settings saved but not deployed }
+        removed: { type: boolean, description: "removed from the compose file, deleted at the next deployment" }
+        addresses: { type: array, items: { type: string } }
+        domains: { type: array, items: { $ref: "#/components/schemas/DomainView" } }
+        ports: { type: array, items: { $ref: "#/components/schemas/Port" } }
+        cpuPercent: { type: number, nullable: true }
+        memoryBytes: { type: integer, nullable: true }
+        memoryLimitBytes: { type: integer }
+        imageUpdate: { nullable: true, allOf: [{ $ref: "#/components/schemas/ImageUpdate" }] }
+        lastDeployment: { nullable: true, allOf: [{ $ref: "#/components/schemas/Deployment" }] }
+        createdAt: { type: string, format: date-time }
+    ServiceViewList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ServiceView" } }
+        nextCursor: { type: string, nullable: true }
+    Settings:
+      type: object
+      required: [concurrentDeploys, logRetentionDays, metricRetentionDays, timezone, versionsKept]
+      properties:
+        logRetentionDays: { type: integer }
+        metricRetentionDays: { type: integer }
+        concurrentDeploys: { type: integer }
+        versionsKept: { type: integer }
+        timezone: { type: string }
+    SettingsPatch:
+      type: object
+      properties:
+        logRetentionDays: { type: integer, nullable: true }
+        metricRetentionDays: { type: integer, nullable: true }
+        concurrentDeploys: { type: integer, nullable: true }
+        versionsKept: { type: integer, nullable: true }
+        timezone: { type: string, nullable: true }
+    SharedNetwork:
+      type: object
+      required: [createdAt, managed, name, services]
+      properties:
+        name: { type: string }
+        managed: { type: boolean, description: created with Deploy (otherwise by another Docker command) }
+        createdAt: { type: string, format: date-time, nullable: true }
+        services: { type: array, items: { $ref: "#/components/schemas/NetworkMember" } }
+    SharedNetworkList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/SharedNetwork" } }
+        nextCursor: { type: string, nullable: true }
+    Source:
+      type: object
+      description: "Source of a service: Git repository, image or database."
+      required: [type]
+      properties:
+        type: { type: string, enum: [git, image, database] }
+        repository: { type: string, description: https address of the repository }
+        branch: { type: string }
+        directory: { type: string, description: subfolder of the repository }
+        dockerfile: { type: string, description: Dockerfile by default }
+        target: { type: string, description: stage of the Dockerfile }
+        accountId: { type: string, description: Git account of a private repository }
+        image: { type: string }
+        engine: { type: string, description: "type database: see GET /databases/engines" }
+        version: { type: string }
+        database: { type: string }
+        username: { type: string }
+        password: { type: string, description: "type database: generated if missing" }
+        volume: { type: string, description: "type database: volume of the data" }
+    SourceView:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [git, image] }
+        image: { type: string }
+        repository: { type: string }
+        branch: { type: string }
+        directory: { type: string }
+        dockerfile: { type: string }
+        target: { type: string }
+        accountId: { type: string }
+    Step:
+      type: object
+      required: [finishedAt, id, label, startedAt, status]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        serviceId: { type: string }
+        status: { type: string, enum: [pending, waiting, running, succeeded, failed, cancelled, skipped] }
+        waitingFor: { type: array, items: { type: string } }
+        error: { type: string }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+    TestResult:
+      type: object
+      description: result of a connection test.
+      required: [latencyMs, message, ok]
+      properties:
+        ok: { type: boolean }
+        message: { type: string }
+        latencyMs: { type: integer }
+        quota: { nullable: true, allOf: [{ $ref: "#/components/schemas/Quota" }] }
+        expiresAt: { type: string, format: date-time, nullable: true }
+    UpdateInfo:
+      type: object
+      required: [available, checkedAt, contract, current, installable, latest, needsInterface, notes, publishedAt]
+      properties:
+        current: { type: string }
+        latest: { type: string }
+        contract: { type: string, description: API contract of the latest version }
+        available: { type: boolean }
+        notes: { type: string }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        checkedAt: { type: string, format: date-time, nullable: true }
+        error: { type: string, description: last check failed }
+        installable: { type: boolean }
+        reason: { type: string, description: why the installation is impossible }
+        needsInterface: { type: boolean, description: "the only obstacle is the interface asking: installable as soon as it is updated" }
+        jobId: { type: string }
+    UpgradeIn:
+      type: object
+      properties:
+        version: { type: string, description: "empty: the next version" }
+    UpgradePlan:
+      type: object
+      required: [backup, blockers, engine, estimatedDowntimeSeconds, freeBytes, from, requiredBytes, services, sizeBytes, versions]
+      properties:
+        engine: { type: string }
+        from: { type: string }
+        versions: { type: array, items: { type: string } }
+        sizeBytes: { type: integer }
+        requiredBytes: { type: integer }
+        freeBytes: { type: integer }
+        estimatedDowntimeSeconds: { type: integer }
+        services: { type: array, items: { $ref: "#/components/schemas/ServiceRef" }, description: stopped during the operation }
+        backup: { type: boolean, description: a backup will be made first (existing routine) }
+        blockers: { type: array, items: { type: string } }
+    ValidateIn:
+      type: object
+      required: [compose]
+      properties:
+        compose: { type: string }
+        projectId: { type: string, description: "also checks ports, domains and variables of the project" }
+        env: { type: array, items: { $ref: "#/components/schemas/Var" } }
+    Var:
+      type: object
+      description: "an environment variable (Value nil: taken from the shared variables)."
+      required: [key, value]
+      properties:
+        key: { type: string }
+        value: { type: string }
+    VarsChange:
+      type: object
+      required: [change, key]
+      properties:
+        key: { type: string }
+        change: { type: string }
+    VersionIn:
+      type: object
+      properties:
+        version: { type: string }
+    VolumeUser:
+      type: object
+      required: [id, name, readOnly, target]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        target: { type: string }
+        readOnly: { type: boolean }
+    VolumeView:
+      type: object
+      required: [backedUp, createdAt, declared, dockerName, exists, external, name, services, sizeBytes]
+      properties:
+        name: { type: string }
+        dockerName: { type: string }
+        declared: { type: boolean, description: "false: data left after a service was deleted" }
+        exists: { type: boolean }
+        external: { type: boolean }
+        sizeBytes: { type: integer, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        services: { type: array, items: { $ref: "#/components/schemas/VolumeUser" } }
+        backedUp: { type: boolean }
+    VolumeViewList:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/VolumeView" } }
+        nextCursor: { type: string, nullable: true }
+    Warning:
+      type: object
+      description: "compose key kept but not applied, questionable value…"
+      required: [line, message, path]
+      properties:
+        path: { type: string }
+        line: { type: integer }
+        message: { type: string }
+    Webhook:
+      type: object
+      required: [path, token, url]
+      properties:
+        token: { type: string }
+        path: { type: string }
+        url: { type: string, nullable: true, description: null if the public address of Deploy is not set }

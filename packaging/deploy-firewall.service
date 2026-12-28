@@ -1,0 +1,15 @@
+# Sample systemd unit: /etc/systemd/system/deploy-firewall.service
+# When the machine boots, the rules for Docker ports are in place before Docker.
+[Unit]
+Description=Docker ports filtered by Deploy
+ConditionPathExists=/var/lib/deploy-core/firewall.nft
+After=ufw.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/env nft -f /var/lib/deploy-core/firewall.nft
+
+[Install]
+WantedBy=multi-user.target

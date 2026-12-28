@@ -1,0 +1,29 @@
+# Sample systemd unit: /etc/systemd/system/deploy-core.service
+[Unit]
+Description=deploy-core (Docker + Caddy)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/deploy-core serve
+# Configuration (see `deploy-core serve -h`):
+Environment=DEPLOY_DATA_DIR=/var/lib/deploy-core
+Environment=DEPLOY_LISTEN=:7070
+#Environment=DEPLOY_ACME_EMAIL=ops@example.com
+#Environment=DEPLOY_PUBLIC_URL=https://api.example.com
+#Environment=DEPLOY_UPDATE_URL=https://example.com/deploy/latest.json
+#Environment=DEPLOY_PUBLIC_IP=203.0.113.10
+# always: a failed update ends with a stop, then the old version is started again
+Restart=always
+RestartSec=2
+# deploy-core drives Docker and replaces its own binary during an update: it must be able to reach /var/run/docker.sock
+# and write to /usr/local/bin.
+User=root
+StateDirectory=deploy-core
+StateDirectoryMode=0700
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
