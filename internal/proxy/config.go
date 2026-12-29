@@ -42,6 +42,7 @@ func BuildConfig(routes []Route, o Options) map[string]any {
 			secure = append(secure, route(r))
 			hosts = append(hosts, r.Host)
 		} else {
+			plain = append(plain, behindTLS(r)...)
 			plain = append(plain, route(r))
 		}
 	}
@@ -55,7 +56,7 @@ func BuildConfig(routes []Route, o Options) map[string]any {
 		"headers": map[string]any{"Content-Type": []string{"text/plain; charset=utf-8"}}}}}
 	servers := map[string]any{"http": map[string]any{"listen": []string{":80"}, "routes": append(append([]any{check}, plain...), unknown), "logs": map[string]any{}}}
 	if len(secure) > 0 {
-		servers["https"] = map[string]any{"listen": []string{":443"}, "routes": append(secure, unknown), "logs": map[string]any{}}
+		servers["https"] = map[string]any{"listen": []string{":443"}, "routes": append(append([]any{check}, secure...), unknown), "logs": map[string]any{}}
 	}
 	apps := map[string]any{"http": map[string]any{"servers": servers}}
 	if o.ACMEEmail != "" && len(hosts) > 0 {
@@ -67,8 +68,9 @@ func BuildConfig(routes []Route, o Options) map[string]any {
 		"admin": map[string]any{"listen": AdminListen},
 		"apps":  apps,
 		// Access logs as JSON on stdout (read from the container logs), the rest on stderr.
+		// Without the admin API: Deploy calls it every few seconds.
 		"logging": map[string]any{"logs": map[string]any{
-			"default": map[string]any{"exclude": []string{"http.log.access"}, "encoder": map[string]any{"format": "json"}},
+			"default": map[string]any{"exclude": []string{"http.log.access", "admin.api"}, "encoder": map[string]any{"format": "json"}},
 			"access": map[string]any{
 				"writer":  map[string]any{"output": "stdout"},
 				"encoder": map[string]any{"format": "json"},
@@ -76,6 +78,18 @@ func BuildConfig(routes []Route, o Options) map[string]any {
 			},
 		}},
 	}
+}
+
+// behindTLS: without HTTPS here, a proxy in front (Cloudflare…) may provide it. The service has to
+// know, for its links and cookies. Only the scheme is taken from the request, never the address.
+func behindTLS(r Route) []any {
+	if r.Redirect != "" {
+		return nil
+	}
+	x := route(r)
+	x["match"] = []any{map[string]any{"host": []string{r.Host}, "header": map[string]any{"X-Forwarded-Proto": []string{"https"}}}}
+	x["handle"].([]any)[0].(map[string]any)["headers"] = map[string]any{"request": map[string]any{"set": map[string]any{"X-Forwarded-Proto": []string{"https"}}}}
+	return []any{x}
 }
 
 func route(r Route) map[string]any {

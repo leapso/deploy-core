@@ -49,9 +49,13 @@ type Deployment struct {
 	StartedAt     *time.Time `json:"startedAt"`
 	FinishedAt    *time.Time `json:"finishedAt"`
 	imageID       string
+	running       bool // its containers are the ones online
 }
 
-const deploymentCols = `d.id, d.job_id, d.project_id, d.service_id, d.service_name, d.status, d.trigger, d.actor, d.image, d.image_id, d.image_digest, d.repository, d.branch, d.commit_sha, d.commit_message, d.commit_author, d.rollback_of, d.error, d.created_at, d.started_at, d.finished_at, d.id = s.deployment_id`
+// The live deployment is the last one that succeeded. When only domains changed, the containers
+// stay those of an earlier one, kept in services.deployment_id.
+const deploymentCols = `d.id, d.job_id, d.project_id, d.service_id, d.service_name, d.status, d.trigger, d.actor, d.image, d.image_id, d.image_digest, d.repository, d.branch, d.commit_sha, d.commit_message, d.commit_author, d.rollback_of, d.error, d.created_at, d.started_at, d.finished_at,
+	s.deployment_id != '' AND d.id = COALESCE((SELECT x.id FROM deployments x WHERE x.service_id = s.id AND x.status = 'succeeded' ORDER BY x.id DESC LIMIT 1), ''), d.id = s.deployment_id`
 
 const deploymentFrom = ` FROM deployments d JOIN services s ON s.id = d.service_id`
 
@@ -60,7 +64,7 @@ func scanDeployment(sc store.Scanner) (*Deployment, error) {
 	var c string
 	var st, fin sql.NullString
 	if err := sc.Scan(&d.ID, &d.JobID, &d.ProjectID, &d.ServiceID, &d.ServiceName, &d.Status, &d.Trigger, &d.Actor, &d.Image, &d.imageID, &d.ImageDigest, &d.Repository, &d.Branch,
-		&d.CommitSHA, &d.CommitMessage, &d.CommitAuthor, &d.RollbackOf, &d.Error, &c, &st, &fin, &d.InService); err != nil {
+		&d.CommitSHA, &d.CommitMessage, &d.CommitAuthor, &d.RollbackOf, &d.Error, &c, &st, &fin, &d.InService, &d.running); err != nil {
 		return nil, err
 	}
 	d.CreatedAt, d.StartedAt, d.FinishedAt = store.Time(c), store.TimePtr(st), store.TimePtr(fin)
@@ -80,7 +84,7 @@ func (d *Deployment) sameCode(o *Deployment) {
 func (e *Engine) markRollback(ctx context.Context, list []*Deployment) {
 	seen := map[string]bool{}
 	for _, d := range list {
-		if d.Status != StSucceeded || d.InService || d.imageID == "" {
+		if d.Status != StSucceeded || d.InService || d.running || d.imageID == "" {
 			continue
 		}
 		ok, known := seen[d.imageID]
@@ -551,7 +555,7 @@ func (e *Engine) keptImages(ctx context.Context) (map[string]bool, error) {
 		if per[d.ServiceID] == nil {
 			per[d.ServiceID] = map[string]bool{}
 		}
-		if s := per[d.ServiceID]; s[d.imageID] || len(s) < n || d.InService {
+		if s := per[d.ServiceID]; s[d.imageID] || len(s) < n || d.InService || d.running {
 			s[d.imageID], keep[d.imageID] = true, true
 		}
 	}
@@ -954,7 +958,7 @@ func (e *Engine) Rollback(ctx context.Context, id string) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.InService {
+	if d.InService || d.running {
 		return nil, apierr.Conflict("already_in_service", "this version is already live")
 	}
 	if !d.CanRollback {

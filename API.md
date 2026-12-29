@@ -29,7 +29,7 @@ Summary of what the API does and of the decisions made. Keep it up to date with 
 
 - **One project = one `compose.yaml`.** The form and the YAML editor change the same file. Unknown keys are kept, with a warning.
 - Settings specific to Deploy live in `x-deploy`: `domains`, `redirects`, `auto`, `git_account`, `strategy`.
-- `domains: ["www.example.com:3000"]`: automatic HTTPS. `"http://www.example.com:3000"`: without HTTPS.
+- `domains: ["www.example.com:3000"]`: automatic HTTPS. `"http://www.example.com:3000"`: without HTTPS, for a proxy in front that already provides it (Cloudflare tunnel…): the service still receives `X-Forwarded-Proto: https`.
 - **Shared variables**: `${NAME}` in the compose file. A single `$` is written `$$`.
 - `depends_on` only applies to services of the same project. Two projects talk through a shared network.
 - Docker names: container `<project>-<service>-<6 characters>`, volume `deploy-<project>-<volume>`. Inside the project, a service answers to its name.

@@ -4,6 +4,8 @@ package api
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -55,6 +57,35 @@ func TestProjects(t *testing.T) {
 	bl := str(do(t, 200, "GET", "/services/"+h+"/compose", nil), "compose")
 	r := do(t, 200, "PUT", "/services/"+h+"/compose?deploy=true", M{"compose": bl + "  stop_grace_period: 1s\n"})
 	wait(t, at(r, "job"), "succeeded")
+
+	// changing only the domains keeps the container, but the new deployment is the live one
+	box := str(find(list(do(t, 200, "GET", "/containers", nil), "items"), "serviceId", h), "id")
+	r = do(t, 200, "PATCH", "/services/"+h+"?deploy=true", M{"domains": L{M{"host": "who.example.com", "port": 80, "https": false}, M{"host": "who2.example.com", "port": 80, "https": false}}})
+	job := str(wait(t, at(r, "job"), "succeeded"), "id")
+	eq(t, "container kept", str(find(list(do(t, 200, "GET", "/containers", nil), "items"), "serviceId", h), "id"), box)
+	for i, x := range list(do(t, 200, "GET", "/deployments?service="+h, nil), "items") {
+		eq(t, "live deployment", at(x, "inService"), str(x, "jobId") == job)
+		if i < 2 {
+			eq(t, "no way back to the same containers", at(x, "canRollback"), false)
+		}
+	}
+
+	// without HTTPS here, the service knows when a proxy in front provides it
+	req, _ := http.NewRequest("GET", web+"/", nil)
+	for _, proto := range []string{"http", "https"} {
+		req.Host = "who2.example.com"
+		req.Header.Set("X-Forwarded-Proto", proto)
+		req.Header.Set("X-Forwarded-For", "198.51.100.7")
+		eventually(t, "scheme "+proto, 10*time.Second, func() bool {
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return false
+			}
+			defer res.Body.Close()
+			b, _ := io.ReadAll(res.Body)
+			return strings.Contains(string(b), "X-Forwarded-Proto: "+proto+"\r") && !strings.Contains(string(b), "198.51.100.7")
+		})
+	}
 
 	// conflicts
 	do(t, 409, "POST", pp+"/services", M{"services": L{web1}})
@@ -297,6 +328,10 @@ func TestLogsAndMetrics(t *testing.T) {
 	}
 	eq(t, "histogram", num(do(t, 200, "GET", "/logs/histogram?service="+id+"&level=error&buckets=10", nil), "total"), 1)
 	do(t, 400, "GET", "/logs?level=grave", nil)
+	// Caddy logs the very first ones, before it has its settings.
+	if n := len(list(do(t, 200, "GET", "/logs?search=received%20request", nil), "items")); n > 4 {
+		t.Errorf("calls of Deploy to Caddy fill the logs: %d lines", n)
+	}
 	recent := 0
 	stream(t, "/metrics/stream", 15*time.Second, nil, func(ev, _ string, v any) bool {
 		if ev == "recent" {

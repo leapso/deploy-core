@@ -354,22 +354,42 @@ func (e *Engine) CheckDomain(ctx context.Context, host string) (*DomainCheck, er
 	return c, nil
 }
 
+// checkPort80 asks the domain for the identifier of this server. A proxy in front of it
+// (Cloudflare…) may send HTTP to HTTPS first: that single redirect is followed.
 func (e *Engine) checkPort80(ctx context.Context, host string) Check {
-	cl := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+host+proxy.CheckPath, nil)
-	if err != nil {
-		return Check{"error", err.Error()}
-	}
-	resp, err := cl.Do(req)
+	secure := "https://" + host + proxy.CheckPath
+	status, body, to, err := fetchOnce(ctx, "http://"+host+proxy.CheckPath)
 	if err != nil {
 		return Check{"error", "nothing responds on port 80: open it in the firewall"}
 	}
+	if status/100 == 3 && to == secure {
+		_, body, _, _ = fetchOnce(ctx, secure)
+	}
+	if body != e.Instance {
+		return Check{"error", "another server responds on port 80 for this domain"}
+	}
+	// A proxy that provides HTTPS but calls this server over HTTP gets the same redirect forever.
+	// The final "/" makes it an ordinary address, which goes through the redirect to HTTPS.
+	if status, _, to, err = fetchOnce(ctx, secure+"/"); err == nil && status/100 == 3 && to == secure+"/" {
+		return Check{"error", "redirect loop: a proxy in front of this server already provides HTTPS, turn HTTPS off for this domain"}
+	}
+	return Check{"ok", "port 80 is open"}
+}
+
+// fetchOnce does not follow redirects: it gives their address. The body is cut short.
+func fetchOnce(ctx context.Context, url string) (status int, body, location string, err error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return 0, "", "", err
+	}
+	cl := &http.Client{Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return 0, "", "", err
+	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-	if strings.TrimSpace(string(b)) == e.Instance {
-		return Check{"ok", "port 80 is open"}
-	}
-	return Check{"error", "another server responds on port 80 for this domain"}
+	return resp.StatusCode, strings.TrimSpace(string(b)), resp.Header.Get("Location"), nil
 }
 
 // acmeError reads a Caddy log line and returns the domain and the Let's Encrypt error.
