@@ -56,9 +56,54 @@ func TestGit(t *testing.T) {
 	tok := str(giteaDo(t, "POST", "/users/dev/tokens", M{"name": time.Now().String(), "scopes": L{"read:repository", "read:user"}}), "sha1")
 
 	eq(t, "private repository", at(do(t, 200, "POST", "/git/inspect", M{"repository": repoURL}), "accessible"), false)
+	// private repository without an account in the compose file
+	bare := "services:\n  site:\n    build: " + repoURL + "#main\n"
+	n := project(t, "No account", bare)
+	failure := func(want string) {
+		t.Helper()
+		if msg := str(wait(t, do(t, 202, "POST", "/projects/"+n+"/deploy", M{}), "failed"), "error"); !strings.Contains(msg, want) {
+			t.Errorf("error: %s", msg)
+		}
+	}
+	failure("no Git account is connected for 127.0.0.1:3000")
+	do(t, 201, "PUT", "/git/accounts/aaa", M{"provider": "gitea", "name": "Aaa", "url": "http://127.0.0.1:3000", "token": "wrong"})
+	failure("none of the connected Git accounts has access")
+	unknown := strings.Replace(bare, "#main\n", "#main\n    x-deploy:\n      git_account: nobody\n", 1)
+	chk := do(t, 200, "POST", "/compose/validate", M{"compose": unknown})
+	eq(t, "unknown account", str(chk, "issues", 0, "message"), "the Git account nobody doesn't exist on this server")
+	eq(t, "its line", num(chk, "issues", 0, "line"), 5)
+	do(t, 409, "POST", "/projects", M{"name": "Unknown account", "compose": unknown})
 	do(t, 201, "PUT", "/git/accounts/acc", M{"provider": "gitea", "name": "Dev", "url": "http://127.0.0.1:3000", "token": tok})
 	do(t, 200, "PUT", "/git/accounts/acc", M{"provider": "gitea", "name": "Gitea", "url": "http://127.0.0.1:3000", "token": nil})
 	eq(t, "search", str(do(t, 200, "GET", "/git/accounts/acc/repositories?search=ap", nil), "items", 0, "name"), "dev/app")
+	// another account can read it too and comes first by name: the one of the address is used
+	giteaDo(t, "DELETE", "/admin/users/other?purge=true", nil)
+	giteaDo(t, "POST", "/admin/users", M{"username": "other", "email": "other@example.com", "password": "devpass123", "must_change_password": false})
+	giteaDo(t, "PUT", "/repos/dev/app/collaborators/other", M{"permission": "read"})
+	otherTok := str(giteaDo(t, "POST", "/users/other/tokens", M{"name": "t", "scopes": L{"read:repository", "read:user"}}), "sha1")
+	do(t, 201, "PUT", "/git/accounts/aab", M{"provider": "gitea", "name": "Aab", "url": "http://127.0.0.1:3000", "token": otherTok})
+	for i := 0; i < 50; i++ { // names are read in the background
+		l := list(do(t, 200, "GET", "/git/accounts", nil), "items")
+		if str(find(l, "id", "acc"), "status") == "ok" && str(find(l, "id", "aab"), "status") == "ok" {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	found := wait(t, do(t, 202, "POST", "/projects/"+n+"/deploy", M{}), "succeeded")
+	raw, _ := json.Marshal(do(t, 200, "GET", "/jobs/"+str(found, "id")+"/logs", nil))
+	if !strings.Contains(string(raw), "with the Git account Gitea") || strings.Contains(string(raw), tok) {
+		t.Errorf("log of the account found: %s", raw)
+	}
+	do(t, 200, "POST", "/compose/validate", M{"compose": strings.Replace(unknown, "nobody", "aaa", 1)})
+	p2 := project(t, "Wrong account", strings.Replace(unknown, "nobody", "aaa", 1))
+	if msg := str(wait(t, do(t, 202, "POST", "/projects/"+p2+"/deploy", M{}), "failed"), "error"); !strings.Contains(msg, "the Git account Aaa has no access") {
+		t.Errorf("error: %s", msg)
+	}
+	for _, x := range []string{n, p2} {
+		wait(t, do(t, 202, "DELETE", "/projects/"+x, nil), "succeeded")
+	}
+	do(t, 204, "DELETE", "/git/accounts/aaa", nil)
+	do(t, 204, "DELETE", "/git/accounts/aab", nil)
 	in := do(t, 200, "POST", "/git/inspect", M{"accountId": "acc", "repository": repoURL})
 	eq(t, "accessible", at(in, "accessible"), true)
 	eq(t, "port found", num(in, "dockerfiles", 0, "ports", 0), 80)

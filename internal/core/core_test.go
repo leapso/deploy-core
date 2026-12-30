@@ -83,9 +83,37 @@ func (zeros) Read(p []byte) (int, error) { return len(p), nil }
 // The token of an account only goes to the server of that account.
 func TestGitTokenTarget(t *testing.T) {
 	a := &GitAccount{Provider: "gitea", URL: "https://git.example.com", token: "token"}
-	for repo, want := range map[string]bool{"https://git.example.com/a/b": true, "http://git.example.com/a/b": false, "https://git.example.com.evil.test/a": false, "https://evil.test/git.example.com": false, "https://git.example.com:8443/a": false} {
+	for repo, want := range map[string]bool{"https://git.example.com/a/b": true, "http://git.example.com/a/b": false, "https://git.example.com.evil.test/a": false, "https://evil.test/git.example.com": false, "https://git.example.com:8443/a": false, "": false} {
 		if got := strings.Contains(strings.Join(gitEnv(repo, a), " "), "extraHeader"); got != want {
 			t.Errorf("%s: %v", repo, got)
+		}
+	}
+}
+
+// The account named in the address goes first, then public access, then the others of the same server.
+func TestGitCandidates(t *testing.T) {
+	list := []*GitAccount{
+		{Name: "Company", URL: "https://github.com", login: "bob"},
+		{Name: "Work", URL: "https://github.com", login: "alice"},
+		{Name: "alice", URL: "https://gitlab.com", login: "alice"},
+	}
+	for repo, want := range map[string]string{
+		"https://github.com/Alice/app.git":  "Work public Company",
+		"https://github.com/company/app":    "Company public Work",
+		"https://github.com/someone/app":    "public Company Work",
+		"https://gitlab.com/alice/sub/app":  "alice public",
+		"https://git.example.com/alice/app": "public",
+	} {
+		got := []string{}
+		for _, a := range candidates(list, repo) {
+			if a == nil {
+				got = append(got, "public")
+			} else {
+				got = append(got, a.Name)
+			}
+		}
+		if s := strings.Join(got, " "); s != want {
+			t.Errorf("%s: %s", repo, s)
 		}
 	}
 }

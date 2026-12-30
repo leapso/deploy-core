@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -500,6 +501,9 @@ func (p *Project) claims(f *compose.File, specs map[string]*compose.Service) map
 		for _, r := range s.Deploy.Redirects {
 			out["host:"+r] = claim{name, pre + ".x-deploy.redirects"}
 		}
+		if a := s.Deploy.GitAccount; a != "" {
+			out["git:"+a+"/"+name] = claim{name, pre + ".x-deploy.git_account"}
+		}
 		for _, n := range s.Networks {
 			if dn, shared := p.networkName(f, n); shared {
 				out["net:"+dn+"/"+name] = claim{name, pre + ".networks"}
@@ -569,6 +573,14 @@ func (e *Engine) conflicts(ctx context.Context, p *Project, f *compose.File, spe
 		case kind == "net" && by != "":
 			net, name, _ := strings.Cut(v, "/")
 			add(c, "%s already has the name %s on the network %s", by, name, net)
+		case kind == "git":
+			id, _, _ := strings.Cut(v, "/")
+			var ae *apierr.Error
+			if _, err := e.gitAccount(ctx, id); errors.As(err, &ae) {
+				add(c, "the Git account %s doesn't exist on this server", id)
+			} else if err != nil {
+				return err
+			}
 		}
 	}
 	// Unknown shared networks.

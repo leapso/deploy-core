@@ -29,6 +29,7 @@ Summary of what the API does and of the decisions made. Keep it up to date with 
 
 - **One project = one `compose.yaml`.** The form and the YAML editor change the same file. Unknown keys are kept, with a warning.
 - Settings specific to Deploy live in `x-deploy`: `domains`, `redirects`, `auto`, `git_account`, `strategy`.
+- `git_account`: ID of the account that reads a private repository (`GET /git/accounts`). An unknown one is refused. Without it, a deployment tries the connected account named in the address (`github.com/<account>/…`), then public access, then the other accounts of the same Git server; the log names the one used.
 - `domains: ["www.example.com:3000"]`: automatic HTTPS. `"http://www.example.com:3000"`: without HTTPS, for a proxy in front that already provides it (Cloudflare tunnel…): the service still receives `X-Forwarded-Proto: https`.
 - **Shared variables**: `${NAME}` in the compose file. A single `$` is written `$$`.
 - `depends_on` only applies to services of the same project. Two projects talk through a shared network.

@@ -46,16 +46,17 @@ type GitAccount struct {
 	CreatedAt time.Time    `json:"createdAt"`
 	UpdatedAt time.Time    `json:"updatedAt"`
 	token     string
+	login     string // on the Git server; empty until the first check
 }
 
-const gitCols = `id, provider, name, url, token_enc, shared, expires_at, status, error, checked_at, created_at, updated_at`
+const gitCols = `id, provider, name, url, token_enc, shared, expires_at, status, error, checked_at, created_at, updated_at, login`
 
 func (e *Engine) scanGit(sc store.Scanner) (*GitAccount, error) {
 	var a GitAccount
 	var tok []byte
 	var exp, chk sql.NullString
 	var c, u string
-	if err := sc.Scan(&a.ID, &a.Provider, &a.Name, &a.URL, &tok, &a.Shared, &exp, &a.Status, &a.Error, &chk, &c, &u); err != nil {
+	if err := sc.Scan(&a.ID, &a.Provider, &a.Name, &a.URL, &tok, &a.Shared, &exp, &a.Status, &a.Error, &chk, &c, &u, &a.login); err != nil {
 		return nil, err
 	}
 	var err error
@@ -226,13 +227,29 @@ func (e *Engine) checkGitAccount(id string) {
 	if err != nil {
 		return
 	}
-	var me any
+	type user struct {
+		Login    string `json:"login"`
+		Username string `json:"username"` // GitLab
+	}
+	var me struct {
+		user
+		Repositories []struct {
+			Owner user `json:"owner"`
+		} `json:"repositories"`
+	}
 	p := "/user"
 	if a.installation() {
 		p = "/installation/repositories?per_page=1"
 	}
 	h, err := a.get(ctx, p, &me)
-	st, msg, exp := "ok", "", a.ExpiresAt
+	st, msg, exp, login := "ok", "", a.ExpiresAt, a.login
+	if me.Login != "" {
+		login = me.Login
+	} else if me.Username != "" {
+		login = me.Username
+	} else if len(me.Repositories) > 0 {
+		login = me.Repositories[0].Owner.Login
+	}
 	if err != nil {
 		st, msg = "error", err.Error()
 		if a.Status == "ok" {
@@ -255,7 +272,7 @@ func (e *Engine) checkGitAccount(id string) {
 			}
 		}
 	}
-	_ = e.St.Exec(ctx, `UPDATE git_accounts SET status = ?, error = ?, checked_at = ?, expires_at = ? WHERE id = ?`, st, msg, store.TS(store.Now()), store.TSPtr(exp), id)
+	_ = e.St.Exec(ctx, `UPDATE git_accounts SET status = ?, error = ?, checked_at = ?, expires_at = ?, login = ? WHERE id = ?`, st, msg, store.TS(store.Now()), store.TSPtr(exp), login, id)
 }
 
 type Repository struct {
@@ -358,6 +375,21 @@ func baseEnv(more ...string) []string {
 	return env
 }
 
+func (a *GitAccount) origin() string { return origin(a.URL) }
+
+// serves: the repository is on the server of this account.
+func (a *GitAccount) serves(repo string) bool {
+	return origin(repo) != "" && origin(repo) == a.origin()
+}
+
+func origin(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // gitEnv: no prompt, no other protocol, machine settings ignored. The token goes
 // through the environment: it appears neither in the arguments nor on disk.
 func gitEnv(repo string, a *GitAccount) []string {
@@ -366,9 +398,7 @@ func gitEnv(repo string, a *GitAccount) []string {
 		return env
 	}
 	// The token is only sent to the server of the account.
-	ru, err1 := url.Parse(repo)
-	au, err2 := url.Parse(a.URL)
-	if err1 != nil || err2 != nil || ru.Host != au.Host || ru.Scheme != au.Scheme {
+	if !a.serves(repo) {
 		return env
 	}
 	user := "oauth2"
@@ -376,7 +406,7 @@ func gitEnv(repo string, a *GitAccount) []string {
 		user = "x-access-token"
 	}
 	h := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+a.token))
-	return append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http."+au.Scheme+"://"+au.Host+"/.extraHeader", "GIT_CONFIG_VALUE_0="+h)
+	return append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http."+a.origin()+"/.extraHeader", "GIT_CONFIG_VALUE_0="+h)
 }
 
 // limited keeps the output of a command without letting it fill the memory.
@@ -414,13 +444,15 @@ func git(ctx context.Context, env []string, args ...string) (string, error) {
 	return out.buf.String(), nil
 }
 
+var errNoAccess = errors.New("repository not found or access denied")
+
 func gitError(s string) error {
 	l := strings.ToLower(s)
 	switch {
 	case strings.Contains(l, "remote branch") && strings.Contains(l, "not found"):
 		return fmt.Errorf("this branch doesn't exist in the repository")
 	case strings.Contains(l, "authentication failed"), strings.Contains(l, "could not read username"), strings.Contains(l, "not found"), strings.Contains(l, "403"):
-		return fmt.Errorf("repository not found or access denied")
+		return errNoAccess
 	case strings.Contains(l, "could not resolve host"), strings.Contains(l, "failed to connect"), strings.Contains(l, "couldn't connect"), strings.Contains(l, "timed out"):
 		return fmt.Errorf("Git server unreachable")
 	}
@@ -437,6 +469,55 @@ func (e *Engine) accountOrNil(ctx context.Context, id string) (*GitAccount, erro
 		return nil, fmt.Errorf("the Git account used no longer exists on this server")
 	}
 	return a, nil
+}
+
+// repoAccount gives the account that reads a repository: the one of the settings, otherwise the one
+// whose name is in the address, otherwise none if it is public, otherwise any account that has access to it.
+func (e *Engine) repoAccount(ctx context.Context, repo, id string) (*GitAccount, error) {
+	reads := func(a *GitAccount) error {
+		_, err := git(ctx, gitEnv(repo, a), "ls-remote", "--", repo, "HEAD")
+		return err
+	}
+	if id != "" {
+		a, err := e.accountOrNil(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if err = reads(a); errors.Is(err, errNoAccess) {
+			err = fmt.Errorf("repository not found, or the Git account %s has no access to it", a.Name)
+		}
+		return a, err
+	}
+	list, err := store.Query(ctx, e.St.DB, e.scanGit, `SELECT `+gitCols+` FROM git_accounts ORDER BY shared, name COLLATE NOCASE`)
+	if err != nil {
+		return nil, err
+	}
+	list = candidates(list, repo)
+	for _, a := range list {
+		if err := reads(a); !errors.Is(err, errNoAccess) {
+			return a, err
+		}
+	}
+	if len(list) == 1 { // only the public access
+		return nil, fmt.Errorf("repository not found, or private: no Git account is connected for %s", strings.TrimPrefix(strings.TrimPrefix(origin(repo), "https://"), "http://"))
+	}
+	return nil, fmt.Errorf("repository not found, or none of the connected Git accounts has access to it")
+}
+
+// candidates sorts what can read a repository: the accounts named in its address, public access (nil), the other accounts of this server.
+func candidates(list []*GitAccount, repo string) []*GitAccount {
+	owner, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(repo, origin(repo)), "/"), "/")
+	first, others := []*GitAccount{}, []*GitAccount{nil}
+	for _, a := range list {
+		switch {
+		case !a.serves(repo):
+		case owner != "" && (strings.EqualFold(owner, a.login) || strings.EqualFold(owner, a.Name)):
+			first = append(first, a)
+		default:
+			others = append(others, a)
+		}
+	}
+	return append(first, others...)
 }
 
 func (e *Engine) tmpDir(prefix string) (string, error) {
@@ -466,9 +547,12 @@ func headCommit(ctx context.Context, env []string, dir string) (Commit, error) {
 
 func (e *Engine) build(ctx context.Context, j *JobRun, p *Project, u *unit) (string, error) {
 	b, d, name := u.spec.Build, u.dep, u.row.Name
-	acc, err := e.accountOrNil(ctx, u.spec.Deploy.GitAccount)
+	acc, err := e.repoAccount(ctx, b.Repository, u.spec.Deploy.GitAccount)
 	if err != nil {
 		return "", err
+	}
+	if acc != nil && u.spec.Deploy.GitAccount == "" {
+		j.Info(name, "Reading the repository with the Git account %s", acc.Name)
 	}
 	dir, err := e.tmpDir("build-")
 	if err != nil {
