@@ -73,6 +73,12 @@ func newerVersion(cur, next string) bool {
 	return versionLess(cc, nn)
 }
 
+// lateRelease: GitHub may still answer the previous version for a few minutes after a release, the one already
+// seen is kept. After an hour the answer is right: that version was withdrawn.
+func lateRelease(known, next *Release) bool {
+	return known != nil && known.PublishedAt != nil && time.Since(*known.PublishedAt) < time.Hour && newerVersion(next.Version, known.Version)
+}
+
 // CheckUpdates returns the published version; refresh queries the version server.
 func (e *Engine) CheckUpdates(ctx context.Context, refresh bool) (*UpdateInfo, error) {
 	c := settingJSON[updateCheck](ctx, e, "update.check")
@@ -85,6 +91,9 @@ func (e *Engine) CheckUpdates(ctx context.Context, refresh bool) (*UpdateInfo, e
 				n.Release = c.Release
 			}
 		} else {
+			if c != nil && lateRelease(c.Release, rel) {
+				rel = c.Release
+			}
 			n.Release = rel
 			if newerVersion(e.Opts.Version, rel.Version) && (c == nil || c.Release == nil || c.Release.Version != rel.Version) {
 				e.Emit(ctx, Event{Type: "update.available", Message: "Deploy " + rel.Version + " is available"}, map[string]any{"version": rel.Version})

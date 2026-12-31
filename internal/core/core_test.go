@@ -128,3 +128,27 @@ func TestIncompatible(t *testing.T) {
 		}
 	}
 }
+
+// Just after a release, an answer that is still the previous version does not hide the new one. A withdrawn version does go away.
+func TestLateRelease(t *testing.T) {
+	at := func(version string, ago time.Duration) *Release {
+		p := time.Now().Add(-ago)
+		return &Release{Version: version, PublishedAt: &p}
+	}
+	for _, c := range []struct {
+		known *Release
+		next  string
+		want  bool
+	}{
+		{at("0.1.2", 5*time.Minute), "0.1.1", true},
+		{at("0.1.2", 2*time.Hour), "0.1.1", false},
+		{at("0.1.2", 5*time.Minute), "0.1.2", false},
+		{at("0.1.2", 5*time.Minute), "0.1.3", false},
+		{&Release{Version: "0.1.2"}, "0.1.1", false},
+		{nil, "0.1.1", false},
+	} {
+		if got := lateRelease(c.known, at(c.next, 0)); got != c.want {
+			t.Errorf("%+v then %s: %v", c.known, c.next, got)
+		}
+	}
+}
